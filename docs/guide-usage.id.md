@@ -921,6 +921,8 @@ Runner adalah loop sisi server yang mengambil card dari Backlog dan menjalankan 
 - Saat balasan terakhir agent di thread task selesai, card otomatis pindah ke Finished. Awal balasan itu menjadi ringkasan hasil card.
 - Card yang tidak bisa diselesaikan agent tetap di Backlog dengan badge **Failed**. Klik **Retry** untuk membuatnya bisa dijalankan kembali. Retry membuka thread baru untuk run berikutnya.
 
+Agent dan sub-agent yang terhubung bisa play, pause, dan mengubah konkurensi lewat MCP tool `stoa__task_runner` (`action: play|pause`, `concurrency: 1–5`; minimal salah satu wajib diisi). Stop dan mode penyelesaian tetap hanya untuk owner. Saat agent mengubah runner, notice muncul di feed room — misalnya, "Ara paused the task runner · tasks" atau "Ara changed the task runner concurrency 2 → 3 · tasks". Notice tidak muncul untuk perubahan yang sama (play saat sudah running, nilai konkurensi yang sama) atau untuk aksi owner.
+
 #### Mode Penyelesaian
 
 Toolbar board memiliki kontrol **Finish** (di sebelah stepper **Parallel**) dengan dua pilihan:
@@ -944,12 +946,13 @@ Agent dan sub-agent bisa mengelola card melalui tool MCP `stoa__task_*`:
 - Selesaikan, blokir (pindah ke Awaiting dengan alasan), atau gagalkan task yang sedang dikerjakan.
 - **Retry card yang gagal** (`task_retry`): card menjadi idle kembali di Backlog; runner atau agent itu sendiri kemudian bisa memulainya. Retry membuka thread baru — thread run yang gagal tetap ada di room sebagai riwayat.
 - Tambahkan komentar ke card mana pun.
+- **Kontrol runner** (`stoa__task_runner`): play atau pause runner, atau atur konkurensi (1–5). Minimal salah satu dari `action` atau `concurrency` wajib diisi; jika keduanya diberikan, konkurensi diterapkan lebih dulu. Lihat catatan di bagian [Runner](#runner) untuk perilaku notice di room.
 
 Card yang diklaim terhitung dalam batas konkurensi room seperti card runner. **Stop** oleh manusia mengembalikan card klaiman ke Backlog tanpa menginterupsi agent. Di UI, card klaiman menampilkan agent pengklaim sebagai pengerja; log event menandai klaim sebagai "took it to Ongoing to work on it".
 
 ### Room yang Diarsip
 
-Di room yang diarsip, Pause dan Stop runner tetap bisa digunakan (hanya owner). Semua operasi task lain mengembalikan error 423.
+Di room yang diarsip, owner bisa pause atau stop runner. Agent bisa pause, tapi tidak bisa play atau mengubah konkurensi (keduanya mengembalikan 423 di room yang diarsip). Semua operasi task lain mengembalikan error 423.
 
 ### Batas
 
@@ -1488,7 +1491,7 @@ Tool dikelompokkan berdasarkan fungsi:
 - **System prompt** — `stoa__room_system_prompt_get/set`, `stoa__agent_system_prompt_get/set`
 - **Sub-agent** — `stoa__sub_agent_list/create/update/delete/trigger`
 - **Automation** — `stoa__automation_list/create/update/delete`, `stoa__connection_list`
-- **Board Tugas** — `stoa__task_list`, `stoa__task_get`, `stoa__task_create`, `stoa__task_update`, `stoa__task_move`, `stoa__task_comment`, `stoa__task_complete`, `stoa__task_block`, `stoa__task_fail`, `stoa__task_retry`, `stoa__task_delete`
+- **Board Tugas** — `stoa__task_list`, `stoa__task_get`, `stoa__task_create`, `stoa__task_update`, `stoa__task_move`, `stoa__task_comment`, `stoa__task_complete`, `stoa__task_block`, `stoa__task_fail`, `stoa__task_retry`, `stoa__task_delete`, `stoa__task_runner`
 - **Server MCP** — `stoa__mcp_catalog`, `stoa__mcp_server_list`, `stoa__mcp_server_add`, `stoa__mcp_server_update` (hanya sesi utama)
 
 Validasi, budget, dan scope berlaku sama seperti REST API. Perubahan konfigurasi (system prompt, CRUD sub-agent, perubahan automation) memunculkan notice permanen di room — `· config` atau `· automation` — sama dengan endpoint REST.

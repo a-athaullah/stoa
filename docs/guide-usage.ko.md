@@ -916,6 +916,8 @@ AI 에이전트가 메시지에서 파일 경로(예: `/home/user/project/file.p
 - 에이전트가 태스크 스레드에서 마지막 답변을 완료하면 카드가 자동으로 Finished로 이동합니다. 해당 답변의 시작 부분이 결과 요약이 됩니다.
 - 에이전트가 완료할 수 없었던 카드는 **Failed** 배지와 함께 Backlog에 남습니다. **Retry** 를 클릭하면 다시 실행 가능해집니다. Retry는 다음 실행을 위한 새 스레드를 엽니다.
 
+에이전트와 연결된 서브에이전트는 `stoa__task_runner` MCP 도구(`action: play|pause`, `concurrency: 1–5`; 하나 이상 필수)를 통해 Play·Pause·동시 실행 수 변경이 가능합니다. Stop과 Finish 모드는 오너 전용으로 유지됩니다. 에이전트가 러너를 변경하면 룸 피드에 notice가 게시됩니다 — 예: "Ara paused the task runner · tasks" 또는 "Ara changed the task runner concurrency 2 → 3 · tasks". 동일한 변경(이미 실행 중일 때 Play, 같은 동시 실행 수 설정) 또는 오너의 작업에는 notice가 게시되지 않습니다.
+
 #### 완료 모드
 
 보드 툴바에는 **Finish** 컨트롤(**Parallel** 동시 실행 스테퍼 옆)이 있으며 두 가지 옵션이 있습니다:
@@ -939,12 +941,13 @@ AI 에이전트가 메시지에서 파일 경로(예: `/home/user/project/file.p
 - 현재 담당하는 태스크를 완료, 차단(이유와 함께 Awaiting으로 이동), 또는 실패 처리.
 - **실패한 카드 재시도** (`task_retry`): 카드가 Backlog에서 다시 유휴 상태가 되며, 러너 또는 에이전트 자신이 시작할 수 있습니다. Retry는 새 스레드를 엽니다 — 실패한 실행의 스레드는 룸에 기록으로 남습니다.
 - 임의의 카드에 댓글 추가.
+- **러너 제어** (`stoa__task_runner`): 러너를 Play·Pause하거나 동시 실행 수(1–5)를 설정합니다. `action` 또는 `concurrency` 중 하나 이상은 필수이며, 둘 다 지정하면 concurrency가 먼저 적용됩니다. 룸 notice 동작은 [러너](#러너) 섹션을 참고하세요.
 
 클레임된 카드는 러너 카드와 동일하게 룸의 동시 실행 제한에 포함됩니다. 사람의 **Stop** 은 클레임된 카드를 Backlog로 반환하지만 에이전트를 중단하지 않습니다. UI에서는 클레임된 카드에 클레임한 에이전트가 작업자로 표시됩니다. 이벤트 로그에는 클레임 이벤트가 "took it to Ongoing to work on it"으로 기록됩니다.
 
 ### 보관된 룸
 
-보관된 룸에서는 러너의 Pause와 Stop이 계속 작동합니다(오너만). 그 외 모든 태스크 작업은 423 오류를 반환합니다.
+보관된 룸에서 오너는 러너를 Pause하거나 Stop할 수 있습니다. 에이전트는 Pause만 가능하며, Play와 concurrency 변경은 보관된 룸에서 423을 반환합니다. 그 외 모든 태스크 작업은 423 오류를 반환합니다.
 
 ### 제한
 
@@ -1483,7 +1486,7 @@ keep-alive 서버도 16개 슬롯 제한에 포함됩니다. 모든 16개 슬롯
 - **시스템 프롬프트** — `stoa__room_system_prompt_get/set`, `stoa__agent_system_prompt_get/set`
 - **서브에이전트** — `stoa__sub_agent_list/create/update/delete/trigger`
 - **자동화** — `stoa__automation_list/create/update/delete`, `stoa__connection_list`
-- **태스크 보드** — `stoa__task_list`, `stoa__task_get`, `stoa__task_create`, `stoa__task_update`, `stoa__task_move`, `stoa__task_comment`, `stoa__task_complete`, `stoa__task_block`, `stoa__task_fail`, `stoa__task_retry`, `stoa__task_delete`
+- **태스크 보드** — `stoa__task_list`, `stoa__task_get`, `stoa__task_create`, `stoa__task_update`, `stoa__task_move`, `stoa__task_comment`, `stoa__task_complete`, `stoa__task_block`, `stoa__task_fail`, `stoa__task_retry`, `stoa__task_delete`, `stoa__task_runner`
 - **MCP 서버** — `stoa__mcp_catalog`, `stoa__mcp_server_list`, `stoa__mcp_server_add`, `stoa__mcp_server_update`（메인 세션 전용）
 
 유효성 검사·예산·스코프 규칙은 REST API와 동일합니다. 구성 변경(시스템 프롬프트, 서브에이전트 CRUD, 자동화 변경)은 룸에 영구 알림을 게시합니다 — `· config` 또는 `· automation` — REST 엔드포인트와 동일합니다.

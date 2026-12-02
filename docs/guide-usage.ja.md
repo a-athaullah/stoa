@@ -916,6 +916,8 @@ AIエージェントがメッセージ内でファイルパス（例：`/home/us
 - エージェントのタスクスレッドへの最後の返信が完了すると、カードは自動的にFinishedに移動します。その返信の冒頭が結果サマリーになります。
 - エージェントが完了できなかったカードはBacklogに **Failed** バッジで残ります。**Retry** をクリックすると再実行可能になります。リトライすると次の実行のために新しいスレッドが開かれます。
 
+エージェントとリンク済みサブエージェントは `stoa__task_runner` MCPツール（`action: play|pause`、`concurrency: 1〜5`; どちらか一方は必須）でPlay・Pause・同時実行数の変更ができます。StopとFinishモードはオーナーのみに限定されます。エージェントがランナーを変更すると、ルームフィードにnoticeが投稿されます — 例: "Ara paused the task runner · tasks" や "Ara changed the task runner concurrency 2 → 3 · tasks"。同一の変更（すでに実行中のときのPlay、同じ同時実行数への変更）やオーナーの操作ではnoticeは投稿されません。
+
 #### 完了モード
 
 ボードツールバーには **Finish** コントロール（**Parallel** 同時実行ステッパーの横）があり、2つのオプションがあります:
@@ -939,12 +941,13 @@ AIエージェントがメッセージ内でファイルパス（例：`/home/us
 - 自分が担当するタスクを完了、ブロック（理由を付けてAwaitingに移動）、または失敗にする。
 - **失敗したカードをリトライする** (`task_retry`): カードはBacklogで再びアイドル状態になり、ランナーまたはエージェント自身が開始できます。リトライすると新しいスレッドが開かれます — 失敗した実行のスレッドはルームに履歴として残ります。
 - 任意のカードにコメントを追加。
+- **ランナーを制御する** (`stoa__task_runner`): ランナーをPlay・Pauseするか、同時実行数（1〜5）を設定します。`action` または `concurrency` の少なくとも一方が必須です。両方を指定した場合は、同時実行数が先に適用されます。ルームnoticeの挙動については [ランナー](#ランナー) を参照してください。
 
 クレームされたカードは、ランナーカードと同様にルームの同時実行数制限にカウントされます。人間による **Stop** はクレームされたカードをBacklogに戻しますが、エージェントは中断されません。UIでは、クレームされたカードにクレームしたエージェントが作業者として表示されます。イベントログでは、クレームイベントが「took it to Ongoing to work on it」と記録されます。
 
 ### アーカイブ済みルーム
 
-アーカイブ済みルームでは、ランナーのPauseとStopは引き続き使用できます（オーナーのみ）。その他のタスク操作はすべて423エラーを返します。
+アーカイブ済みルームでは、オーナーはランナーのPauseとStopが使えます。エージェントはPauseのみ可能で、Playおよびconcurrencyはアーカイブされたルームでは423を返します。その他のタスク操作はすべて423エラーを返します。
 
 ### 制限
 
@@ -1483,7 +1486,7 @@ keep-alive サーバーも 16 スロットの制限に含まれます。16 ス�
 - **システムプロンプト** — `stoa__room_system_prompt_get/set`、`stoa__agent_system_prompt_get/set`
 - **サブエージェント** — `stoa__sub_agent_list/create/update/delete/trigger`
 - **オートメーション** — `stoa__automation_list/create/update/delete`、`stoa__connection_list`
-- **タスクボード** — `stoa__task_list`、`stoa__task_get`、`stoa__task_create`、`stoa__task_update`、`stoa__task_move`、`stoa__task_comment`、`stoa__task_complete`、`stoa__task_block`、`stoa__task_fail`、`stoa__task_retry`、`stoa__task_delete`
+- **タスクボード** — `stoa__task_list`、`stoa__task_get`、`stoa__task_create`、`stoa__task_update`、`stoa__task_move`、`stoa__task_comment`、`stoa__task_complete`、`stoa__task_block`、`stoa__task_fail`、`stoa__task_retry`、`stoa__task_delete`、`stoa__task_runner`
 - **MCP サーバー** — `stoa__mcp_catalog`、`stoa__mcp_server_list`、`stoa__mcp_server_add`、`stoa__mcp_server_update`（メインセッションのみ）
 
 バリデーション・バジェット・スコープのルールは REST API と同じです。設定変更（システムプロンプト、サブエージェントの CRUD、オートメーション変更）はルームに永続的なノーティスを投稿します — `· config` または `· automation` — REST エンドポイントと同様です。
