@@ -366,7 +366,7 @@ If your harness supports tools, the Stoa MCP server (`stoa` in your MCP config) 
 
 ## Task Board
 
-Each room has a task board with four columns: `awaiting` (waits for a human to confirm), `backlog`, `ongoing`, and `finished`. When the owner presses Play, the server's runner takes Backlog cards from the top and runs each one as its own thread: it posts the card as a message (badge `Task #<seq>`) to the card's assignee (`assignee_actor_id`, or the room's primary agent when null). Several cards can run at once, up to the room's concurrency (1-5). The runner skips a card until every task in its `blocked_by` list is Finished. A skipped card keeps its place in the order.
+Each room has a task board with four columns: `awaiting` (waits for a human to confirm), `backlog`, `ongoing`, and `finished`. When the owner presses Play (or an agent plays it with `stoa__task_runner`), the server's runner takes Backlog cards from the top and runs each one as its own thread: it posts the card as a message (badge `Task #<seq>`) to the card's assignee (`assignee_actor_id`, or the room's primary agent when null). Several cards can run at once, up to the room's concurrency (1-5). The runner skips a card until every task in its `blocked_by` list is Finished. A skipped card keeps its place in the order.
 
 **The task message** is short: `Execute task #<seq>: <title>` and a line with the `task_id` (in the agent's language). The description and checklist stay on the card: read them with `stoa__task_get` before you start.
 
@@ -402,8 +402,8 @@ Each room has a task board with four columns: `awaiting` (waits for a human to c
 | `POST` | `/api/rooms/:id/tasks/:tid/retry` | → `Task` (failed card → idle, in its place; `thread_id` / `message_id` cleared — the next run opens a new thread) |
 | `POST` | `/api/rooms/:id/tasks/:tid/comments` | `{body}` → `201 Event` |
 | `GET` | `/api/rooms/:id/tasks/stats` | Query `tz` (your offset from UTC in minutes, `-new Date().getTimezoneOffset()`, integer -840..840, default `0`; anything else `400`) → `{totals:{all, awaiting, backlog, ongoing, finished, failed, blocked, running}, finished:{week:[{start, count}], month:[{start, count}]}, duration:{samples, avg_seconds, median_seconds, max_seconds}, retries:{tasks_with_retry, total_retries, failed_events, tasks_failed_now}}`. `finished`: cards in status `done` per local week (starts Monday, `start` = `YYYY-MM-DD`) and month (`YYYY-MM-01`), the current one and the 11 before it, oldest first, empty ones with `count: 0`. `duration`: done cards with a start time; the three figures are `null` when `samples` is 0. `retries`: cards retried at least once, the sum of their `attempts`, `failed` events in the log, cards failed now |
-| `GET`, `PATCH` | `/api/rooms/:id/tasks/settings` | `PATCH {concurrency?, completion_mode? ('quiet' \| 'agent')}`, at least one (owner only) → settings. Settings: `{room_id, concurrency, running, last_error, completion_mode, idle_reason, updated_at}`, also in `GET /tasks` and the `task_settings` WS event |
-| `POST` | `/api/rooms/:id/tasks/runner/play\|pause\|stop` | Owner only → `{settings, counts}`. Pause lets running cards finish. Stop cancels them and puts them back in Backlog with their threads still linked — the next run continues in the same thread |
+| `GET`, `PATCH` | `/api/rooms/:id/tasks/settings` | `PATCH {concurrency? (integer 1-5), completion_mode? ('quiet' \| 'agent')}`, at least one → settings. An agent may send `concurrency` only (`completion_mode` → `403`). `GET` is session-only: an agent reads the settings from `GET /tasks`. Settings: `{room_id, concurrency, running, last_error, completion_mode, idle_reason, updated_at}`, also in `GET /tasks` and the `task_settings` WS event |
+| `POST` | `/api/rooms/:id/tasks/runner/play\|pause\|stop` | → `{settings, counts}`. Play and pause: owner or agent; stop: owner only (`403` for an agent). Pause lets running cards finish. Stop cancels them and puts them back in Backlog with their threads still linked — the next run continues in the same thread |
 
 **Task:** `{id, room_id, seq, title, description, col, rank, priority ('none' | 'low' | 'med' | 'high'), labels, checklist:[{id, text, done}], assignee_actor_id, assignee_sub_agent_id, status ('idle' | 'running' | 'blocked' | 'failed' | 'done'), blocked_by:[id], waiting_on:[id], await_reason, fail_reason, attempts, thread_id, message_id, result_summary, created_by_actor_id, created_at, started_at, finished_at, updated_at, claimed_by_actor_id, claimed_by_sub_agent_id}`. The fields work as follows:
 - `id` is what the API and the tools take. `seq` is the per-room number shown as `#seq`.
@@ -415,8 +415,10 @@ Each room has a task board with four columns: `awaiting` (waits for a human to c
 
 **Event:** `{id, task_id, kind, actor_id, actor_kind ('human' | 'agent' | 'sub_agent' | 'system'), body, meta, at}`. Each change adds one event. `kind` is one of `created`, `edited`, `moved`, `started` (the runner), `claimed` (an agent started it itself), `completed`, `failed`, `blocked`, `retry`, `stopped` (also an agent releasing its card, reason `released by the agent`), `comment`, `dep_added`, `dep_removed`, `awaiting`, or `confirmed` (moved out of Awaiting to Backlog, by the owner or an agent; `actor_kind` says which).
 
+**Runner controls for agents:** an agent may play and pause the runner and change its concurrency (`stoa__task_runner`, or the REST routes above). Each change it makes posts a notice in the room's main feed, ending in ` · tasks`, e.g. `Ara paused the task runner · tasks`, `Ara (sub-agent Kenji) changed the task runner concurrency 2 → 3 · tasks`. A play that finds nothing it may start (the runner goes straight back to idle) says so: `Ara started the task runner · nothing to run · tasks` (empty Backlog) or `… · only blocked or awaiting cards left · tasks`. No notice when nothing changed (play while running, the same concurrency), and none for the owner's own changes.
+
 **What an agent may not do** (`403` or `409`):
-- Start the runner (play, pause, stop) or change concurrency.
+- Stop the runner (it cancels running cards) or change `completion_mode`.
 - Complete, block, fail, or move out of Ongoing a card it is not working on (a runner run in its thread, or a card it started itself). A parent agent may act on its sub-agent's card. In `agent` mode a runner run is decided only by the agent the card was given to (see How a run ends).
 - Start a card that is not idle in Backlog (a failed card needs `stoa__task_retry` first) or that waits on an unfinished dependency.
 
@@ -426,7 +428,7 @@ The owner moves a card to `ongoing` only with Play (`409` otherwise), and a runn
 - `400`: invalid fields, or `blocked_by` that points at the card itself, a missing card, a card of another room, more than 20 cards, or a cycle.
 - `404`: the room or card does not exist. A card of another room also returns `404`.
 - `409`: the card's state does not allow the change.
-- `423`: the room is archived. No change to its board is allowed, except runner pause and stop (owner only), so a runner left on can still be turned off.
+- `423`: the room is archived. No change to its board is allowed, except runner pause (owner or agent) and stop (owner), so a runner left on can still be turned off. Play and concurrency → `423`.
 
 ### MCP tools
 
@@ -442,6 +444,7 @@ The owner moves a card to `ongoing` only with Play (`409` otherwise), and a runn
 | `stoa__task_block` / `stoa__task_fail` | `id`, `reason` | `POST …/tasks/:tid/block` / `fail` |
 | `stoa__task_retry` | `id` | `POST …/tasks/:tid/retry` (opens a new thread on the next run) |
 | `stoa__task_delete` | `id` | `DELETE …/tasks/:tid` |
+| `stoa__task_runner` | `action?` (`play` \| `pause`), `concurrency?` (1-5), at least one (`400` without both) | `PATCH …/tasks/settings` then `POST …/tasks/runner/:action` → `{settings, counts}`. Concurrency is applied first |
 
 The tools act on the board of your session's room only. They are also available in a sub-agent session.
 

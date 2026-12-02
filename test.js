@@ -2270,6 +2270,13 @@ function runUnitTests() {
       assert.deepStrictEqual(matchAgentRoute('GET', '/api/rooms/12/memory'), { scope: 'room', id: 12 }, 'memory is not a read route');
       assert.deepStrictEqual(matchAgentRoute('GET', '/api/rooms/12/tasks/stats'), { scope: 'room', id: 12, read: true }, 'task stats: read route');
       assert.strictEqual(matchAgentRoute('POST', '/api/rooms/12/tasks/stats'), null);
+      // Runner play / pause / concurrency open to agents (task #50); stop and GET settings stay session-only.
+      for (const [m, p] of [['POST', '/api/rooms/12/tasks/runner/play'], ['POST', '/api/rooms/12/tasks/runner/pause'], ['PATCH', '/api/rooms/12/tasks/settings']]) {
+        assert.deepStrictEqual(matchAgentRoute(m, p), { scope: 'room', id: 12 }, `${m} ${p}`);
+      }
+      for (const [m, p] of [['POST', '/api/rooms/12/tasks/runner/stop'], ['GET', '/api/rooms/12/tasks/settings'], ['POST', '/api/rooms/12/tasks/runner/play/x'], ['PATCH', '/api/rooms/12/tasks/runner/play']]) {
+        assert.strictEqual(matchAgentRoute(m, p), null, `${m} ${p}`);
+      }
     });
     ut('agent-scope — wrong method, suffix, or admin route → null', () => {
       assert.strictEqual(matchAgentRoute('DELETE', '/api/rooms/12/message'), null);
@@ -7539,7 +7546,7 @@ process.stdin.on('end', () => process.exit(0));
         w.tasks.complete(10, AG, a.id);
         assert.strictEqual(w.tasks.move(10, AG, dep.id, { col: 'ongoing' }).status, 200, 'dependency Finished → it can start');
         assert.strictEqual(w.tasks.move(11, { actorId: 4, subAgentId: null }, failed.id, { col: 'ongoing' }).status, 404, 'card of another room');
-        const tools = Object.fromEntries(taskMcpTools(w.tasks).map(t => [t.name, t]));
+        const tools = Object.fromEntries(taskMcpTools(w.tasks, w.runner).map(t => [t.name, t]));
         const c = mk(w, 'C');
         assert.match(JSON.parse(tools.task_move.call({ roomId: 11, actorId: 2 }, { id: c.id, col: 'ongoing' }).content[0].text).error, /agent_scope_denied/);
         w.db.prepare("UPDATE rooms SET archived_at=datetime('now') WHERE id=10").run();
@@ -7699,6 +7706,7 @@ process.stdin.on('end', () => process.exit(0));
         assert.strictEqual(w.tasks.access(10, AG, { write: true }).status, 423);
         assert.strictEqual(w.tasks.access(10, AG).status, 403);
         assert.strictEqual(w.tasks.access(10, H, { write: true, halt: true }), null, 'runner pause / stop stay allowed: a running runner must be stoppable');
+        assert.strictEqual(w.tasks.access(10, AG, { write: true, halt: true }), null, 'an agent may pause it too (stop: lib/room-tasks-runner.js 403)');
       } finally { w.close(); }
     });
 
@@ -7825,9 +7833,109 @@ process.stdin.on('end', () => process.exit(0));
         w.reply(a.id, 2, 'late');
         w.runner.checkRuns(); w.runner.checkRuns();
         assert.strictEqual(w.tasks.get(10, a.id).body.status, 'idle');
-        for (const op of ['play', 'pause', 'stop']) assert.strictEqual(w.runner[op](10, AG).status, 403, `agent ${op}`);
-        assert.strictEqual(w.tasks.updateSettings(10, AG, { concurrency: 3 }).status, 403);
+        assert.strictEqual(w.runner.stop(10, AG).status, 403, 'agent stop');
         assert.strictEqual(w.tasks.updateSettings(10, H, { concurrency: 6 }).status, 400);
+      } finally { w.close(); }
+    });
+
+    // Agents drive play / pause / concurrency (owner decision 2026-12-02, task #50); stop + completion_mode stay human.
+    const SUB = { actorId: 2, subAgentId: 7 };
+    const runnerNotices = (w, roomId = 10) => w.db.prepare(`SELECT m.content, rp.actor_id, m.thread_id FROM messages m JOIN room_participants rp ON rp.id=m.participant_id
+      WHERE m.room_id=? AND m.state='system_event' ORDER BY m.id`).all(roomId);
+
+    await uta('Tasks runner agent — play / pause / concurrency by an agent or its sub-agent; one " · tasks" notice per real change, named from ids; owner changes post nothing', async () => {
+      const w = world();
+      try {
+        mk(w, 'A'); mk(w, 'B'); mk(w, 'C'); mk(w, 'D');
+        assert.strictEqual(w.tasks.updateSettings(10, H, { concurrency: 2 }).status, 200);
+        w.runner.play(10, H);
+        await tick();
+        w.runner.pause(10, H);
+        assert.deepStrictEqual(runnerNotices(w), [], 'owner play / pause / concurrency post nothing');
+        w.runner.stop(10, H);
+        let r = w.tasks.updateSettings(10, AG, { concurrency: 3 });
+        assert.deepStrictEqual([r.status, r.body.concurrency, w.tasks.getSettings(10).body.settings.concurrency], [200, 3, 3]);
+        assert.strictEqual(w.tasks.updateSettings(10, AG, { concurrency: 3 }).status, 200, 'same value: allowed');
+        r = w.runner.play(10, SUB);
+        assert.deepStrictEqual([r.status, r.body.settings.running, r.body.counts.running], [200, true, 3], 'started up to the agent-set concurrency');
+        await tick();
+        assert.strictEqual(w.runner.play(10, AG).status, 200, 'play while running');
+        r = w.runner.pause(10, AG);
+        assert.deepStrictEqual([r.status, r.body.settings.running, r.body.counts.running], [200, false, 3], 'pause lets running cards finish');
+        assert.strictEqual(w.runner.pause(10, AG).status, 200, 'pause while paused');
+        assert.deepStrictEqual(runnerNotices(w), [
+          { content: 'A changed the task runner concurrency 2 → 3 · tasks', actor_id: 2, thread_id: null },
+          { content: 'A (sub-agent probe) started the task runner · tasks', actor_id: 2, thread_id: null },
+          { content: 'A paused the task runner · tasks', actor_id: 2, thread_id: null },
+        ], 'only real changes, main feed, posted as the agent participant');
+        const pushed = w.sent.filter(m => m.type === 'message_new').map(m => [m.roomId, m.message.content, m.message.state]);
+        assert.deepStrictEqual(pushed.at(-1), [10, 'A paused the task runner · tasks', 'system_event'], 'broadcast to the room');
+        // The name follows the caller's ids: renaming the agent changes the next notice; another agent's own name.
+        w.db.prepare("UPDATE actors SET name='Ara' WHERE id=2").run();
+        w.db.prepare("UPDATE sub_agents SET label='kenji' WHERE id=7").run();
+        w.tasks.updateSettings(10, SUB, { concurrency: 1 });
+        w.tasks.updateSettings(10, { actorId: 3, subAgentId: null }, { concurrency: 2 });
+        assert.deepStrictEqual(runnerNotices(w).slice(3).map(n => [n.content, n.actor_id]), [
+          ['Ara (sub-agent kenji) changed the task runner concurrency 3 → 1 · tasks', 2],
+          ['C changed the task runner concurrency 1 → 2 · tasks', 3],
+        ]);
+        assert.deepStrictEqual(runnerNotices(w, 11), [], 'nothing in another room');
+      } finally { w.close(); }
+    });
+
+    await uta('Tasks runner agent — stop and completion_mode stay human (403, nothing changes); concurrency validated 1-5 for agents too', async () => {
+      const w = world();
+      try {
+        const a = mk(w, 'A');
+        w.runner.play(10, H);
+        await tick();
+        for (const who of [AG, SUB]) {
+          const r = w.runner.stop(10, who);
+          assert.deepStrictEqual([r.status, r.body.error], [403, 'only a human stops the runner']);
+        }
+        assert.deepStrictEqual([w.tasks.get(10, a.id).body.status, w.deps.aborted.length, w.tasks.getSettings(10).body.settings.running], ['running', 0, true], 'stop refused: nothing aborted');
+        for (const body of [{ completion_mode: 'agent' }, { concurrency: 2, completion_mode: 'agent' }, { completion_mode: 'quiet' }]) {
+          const r = w.tasks.updateSettings(10, SUB, body);
+          assert.deepStrictEqual([r.status, r.body.error], [403, 'only a human changes completion_mode'], JSON.stringify(body));
+        }
+        for (const bad of [0, 6, 2.5, '3', null, -1]) {
+          const r = w.tasks.updateSettings(10, AG, { concurrency: bad });
+          assert.deepStrictEqual([r.status, r.body.error], [400, 'concurrency must be an integer 1-5'], String(bad));
+        }
+        assert.strictEqual(w.tasks.updateSettings(10, AG, {}).status, 400, 'nothing to update');
+        assert.deepStrictEqual([w.tasks.getSettings(10).body.settings.concurrency, w.tasks.getSettings(10).body.settings.completion_mode], [1, 'quiet'], 'refused patches wrote nothing');
+        assert.deepStrictEqual(runnerNotices(w), [], 'refused calls post nothing');
+        assert.strictEqual(w.runner.stop(10, H).status, 200, 'the owner still stops it');
+      } finally { w.close(); }
+    });
+
+    await uta('Tasks runner agent — play notice tells what it achieved: nothing to run / only blocked / idle error vs a plain "started" once a card runs (QA N1)', async () => {
+      const w = world();
+      try {
+        const texts = () => runnerNotices(w).map(n => n.content);
+        let r = w.runner.play(10, AG).body;
+        assert.deepStrictEqual([r.settings.running, r.settings.idle_reason], [false, 'empty']);
+        const a = mk(w, 'A', { col: 'awaiting', await_reason: 'ok?' });
+        mk(w, 'B', { blocked_by: [a.id] });
+        r = w.runner.play(10, SUB).body;
+        assert.deepStrictEqual([r.settings.running, r.settings.idle_reason], [false, 'blocked']);
+        const c = mk(w, 'C');
+        w.deps.online.delete(2);
+        r = w.runner.play(10, AG).body;
+        assert.deepStrictEqual([r.settings.running, r.settings.idle_reason], [false, 'error']);
+        w.deps.online.add(2);
+        r = w.runner.play(10, AG).body;
+        assert.deepStrictEqual([r.settings.running, r.counts.running, w.tasks.get(10, c.id).body.status], [true, 1, 'running']);
+        assert.strictEqual(w.runner.play(10, AG).status, 200, 'play while running');
+        assert.deepStrictEqual(texts(), [
+          'A started the task runner · nothing to run · tasks',
+          'A (sub-agent probe) started the task runner · only blocked or awaiting cards left · tasks',
+          `A started the task runner · idle: task #${c.seq}: agent is offline · tasks`,
+          'A started the task runner · tasks',
+        ], 'each play from idle posts once; the suffix follows the idle reason after the tick');
+        w.runner.stop(10, H);
+        w.runner.play(10, H);
+        assert.strictEqual(runnerNotices(w).length, 4, 'owner play: still no notice');
       } finally { w.close(); }
     });
 
@@ -7903,7 +8011,7 @@ process.stdin.on('end', () => process.exit(0));
     await uta('Tasks MCP tools — task_get / complete / block / fail descriptions carry how a runner task ends in both completion modes', async () => {
       const w = world();
       try {
-        const tools = Object.fromEntries(taskMcpTools(w.tasks).map(t => [t.name, t.description]));
+        const tools = Object.fromEntries(taskMcpTools(w.tasks, w.runner).map(t => [t.name, t.description]));
         assert.ok(tools.task_get.includes('read it here (description, checklist) before you start'), tools.task_get);
         for (const name of ['task_get', 'task_complete', 'task_block', 'task_fail']) {
           const dsc = tools[name];
@@ -8642,8 +8750,8 @@ process.stdin.on('end', () => process.exit(0));
     await uta('Tasks MCP tools — room + caller from the token, agent limits, isError on refusal', async () => {
       const w = world();
       try {
-        const tools = Object.fromEntries(taskMcpTools(w.tasks).map(t => [t.name, t]));
-        assert.deepStrictEqual(Object.keys(tools).sort(), ['task_block', 'task_comment', 'task_complete', 'task_create', 'task_delete', 'task_fail', 'task_get', 'task_list', 'task_move', 'task_retry', 'task_update']);
+        const tools = Object.fromEntries(taskMcpTools(w.tasks, w.runner).map(t => [t.name, t]));
+        assert.deepStrictEqual(Object.keys(tools).sort(), ['task_block', 'task_comment', 'task_complete', 'task_create', 'task_delete', 'task_fail', 'task_get', 'task_list', 'task_move', 'task_retry', 'task_runner', 'task_update']);
         assert.ok(!('room_id' in tools.task_create.inputSchema.properties));
         const call = (name, ident, args) => { const r = tools[name].call(ident, args); return { err: !!r.isError, body: JSON.parse(r.content[0].text) }; };
         const me = { roomId: 10, actorId: 2, subAgentId: null };
@@ -8672,7 +8780,7 @@ process.stdin.on('end', () => process.exit(0));
     await uta('Tasks MCP task_retry — an agent retries a failed card (same core as HTTP retry); not failed, other room, archived room refused', async () => {
       const w = world();
       try {
-        const tools = Object.fromEntries(taskMcpTools(w.tasks).map(t => [t.name, t]));
+        const tools = Object.fromEntries(taskMcpTools(w.tasks, w.runner).map(t => [t.name, t]));
         const call = (name, ident, args) => { const r = tools[name].call(ident, args); return { err: !!r.isError, body: JSON.parse(r.content[0].text) }; };
         const me = { roomId: 10, actorId: 2, subAgentId: null };
         const a = mk(w, 'A'); mk(w, 'B');
@@ -8702,6 +8810,48 @@ process.stdin.on('end', () => process.exit(0));
         w.db.prepare("UPDATE rooms SET archived_at=datetime('now') WHERE id=10").run();
         assert.match(call('task_retry', me, { id: a.id }).body.error, /archived/);
         assert.strictEqual(w.tasks.get(10, a.id).body.status, 'failed');
+      } finally { w.close(); }
+    });
+
+    await uta('Tasks MCP task_runner — action / concurrency (concurrency first), room from the token, 400 / 403 / 423 guards, archived pause allowed', async () => {
+      const w = world();
+      try {
+        const tools = Object.fromEntries(taskMcpTools(w.tasks, w.runner).map(t => [t.name, t]));
+        const call = (ident, args) => { const r = tools.task_runner.call(ident, args); return { err: !!r.isError, body: JSON.parse(r.content[0].text) }; };
+        const me = { roomId: 10, actorId: 2, subAgentId: null };
+        const schema = tools.task_runner.inputSchema;
+        assert.deepStrictEqual([schema.properties.action.enum, schema.properties.concurrency.minimum, schema.properties.concurrency.maximum, schema.required, 'room_id' in schema.properties], [['play', 'pause'], 1, 5, [], false]);
+        mk(w, 'A'); mk(w, 'B'); mk(w, 'C');
+        for (const [args, error] of [[{}, 'action or concurrency required'], [undefined, 'action or concurrency required'], [{ action: 'stop' }, 'action must be one of play, pause'],
+          [{ action: 'play', concurrency: 9 }, 'concurrency must be an integer 1-5'], [{ concurrency: 0 }, 'concurrency must be an integer 1-5'], [{ concurrency: '2' }, 'concurrency must be an integer 1-5']]) {
+          assert.deepStrictEqual(call(me, args), { err: true, body: { error } }, JSON.stringify(args));
+        }
+        assert.strictEqual(w.tasks.getSettings(10).body.settings.running, false, 'a refused call with a valid action did not play');
+        assert.strictEqual(call({ roomId: null, actorId: 2 }, { action: 'play' }).body.error, 'this MCP session is not bound to a room');
+        assert.strictEqual(call({ roomId: 11, actorId: 2 }, { action: 'play' }).body.error, 'agent_scope_denied', 'not a participant of room 11');
+        assert.strictEqual(call({ roomId: 10, actorId: 2, subAgentId: 8 }, { concurrency: 2 }).body.error, 'agent_scope_denied', 'sub-agent not linked');
+        assert.deepStrictEqual([w.tasks.getSettings(10).body.settings.concurrency, w.tasks.getSettings(11).body.settings.running], [1, false]);
+        // Both: concurrency applied before play, so all its slots fill at once; completion_mode is not passed through.
+        let r = call({ roomId: 10, actorId: 2, subAgentId: 7 }, { concurrency: 2, action: 'play', completion_mode: 'agent' });
+        assert.strictEqual(r.err, false, JSON.stringify(r.body));
+        assert.deepStrictEqual([r.body.settings.concurrency, r.body.settings.running, r.body.counts.running, r.body.settings.completion_mode], [2, true, 2, 'quiet']);
+        r = call(me, { concurrency: 3 });
+        assert.deepStrictEqual([r.err, r.body.settings.concurrency, Object.keys(r.body).sort()], [false, 3, ['counts', 'settings']], 'concurrency alone → settings + counts');
+        await tick();
+        assert.strictEqual(w.tasks.getSettings(10).body.counts.running, 3, 'concurrency up kicks the runner');
+        assert.deepStrictEqual(runnerNotices(w).map(n => n.content), [
+          'A (sub-agent probe) changed the task runner concurrency 1 → 2 · tasks',
+          'A (sub-agent probe) started the task runner · tasks',
+          'A changed the task runner concurrency 2 → 3 · tasks',
+        ]);
+        // Archived room: play / concurrency 423 (also with pause), pause alone allowed.
+        w.db.prepare("UPDATE rooms SET archived_at=datetime('now') WHERE id=10").run();
+        for (const args of [{ action: 'play' }, { concurrency: 2 }, { concurrency: 2, action: 'pause' }]) {
+          assert.deepStrictEqual(call(me, args), { err: true, body: { error: 'room is archived' } }, JSON.stringify(args));
+        }
+        r = call(me, { action: 'pause' });
+        assert.deepStrictEqual([r.err, r.body.settings.running, r.body.settings.concurrency], [false, false, 3], 'a runner left on is still paused by an agent');
+        assert.strictEqual(runnerNotices(w).at(-1).content, 'A paused the task runner · tasks');
       } finally { w.close(); }
     });
 
@@ -12580,7 +12730,7 @@ async function run() {
       assert.strictEqual((await req('DELETE', `/api/rooms/${outRoomId}/tasks/${theirs.body.id}`)).status, 204);
     });
 
-    await test('Tasks — agent secret: participant may edit / move to awaiting / confirm / start a card itself, never drive the runner; other room 403', async () => {
+    await test('Tasks — agent secret: participant may edit / move to awaiting / confirm / start a card itself, never stop the runner; other room 403', async () => {
       if (!ready()) { console.log('    (skipped)'); return; }
       const c = await asAgent(agA, 'POST', base(), { title: 'Agent made this' });
       assert.strictEqual(c.status, 201, JSON.stringify(c.body));
@@ -12597,9 +12747,7 @@ async function run() {
       assert.strictEqual((await asAgent(agOut, 'POST', `${base()}/${c.body.id}/complete`, {})).status, 403, 'agent of another room');
       const done = await asAgent(agA, 'POST', `${base()}/${c.body.id}/complete`, { summary: 'did it myself' });
       assert.deepStrictEqual([done.status, done.body.col, done.body.result_summary], [200, 'finished', 'did it myself']);
-      assert.strictEqual((await asAgent(agA, 'POST', `${base()}/runner/play`)).status, 403);
       assert.strictEqual((await asAgent(agA, 'POST', `${base()}/runner/stop`)).status, 403);
-      assert.strictEqual((await asAgent(agA, 'PATCH', `${base()}/settings`, { concurrency: 3 })).status, 403);
       assert.strictEqual((await asAgent(agA, 'POST', `${base()}/${c.body.id}/complete`, {})).status, 409, 'not running');
       assert.strictEqual((await asAgent(agOut, 'GET', base())).status, 403);
       assert.strictEqual((await asAgent(agOut, 'POST', base(), { title: 'intruder' })).status, 403);
@@ -12799,6 +12947,60 @@ async function run() {
         await completeRun(agA.ws, roomId, m2);
       }
       for (const id of [a.id, b.id]) await req('DELETE', `${base()}/${id}`);
+    });
+
+    await test('Tasks — agent secret drives play / pause / concurrency (task #50): " · tasks" notice in feed + WS, stop / completion_mode 403, other room 403, archived pause only', async () => {
+      if (!ready()) { console.log('    (skipped)'); return; }
+      const notices = () => tDb.prepare("SELECT content FROM messages WHERE room_id=? AND state='system_event' AND content LIKE '% · tasks' ORDER BY id").all(roomId).map(r => r.content);
+      const name = tDb.prepare('SELECT name FROM actors WHERE id=?').get(agA.actorId).name;
+      assert.strictEqual(tDb.prepare("SELECT COUNT(*) AS c FROM room_tasks WHERE room_id=? AND col='backlog' AND status='idle'").get(roomId).c, 0, 'precondition: nothing for the runner to start');
+      // A card the agent started itself keeps the runner on after play (a running card), without a server turn.
+      const c = await asAgent(agA, 'POST', base(), { title: 'Agent keeps the runner busy' });
+      assert.strictEqual((await asAgent(agA, 'POST', `${base()}/${c.body.id}/move`, { col: 'ongoing' })).status, 200);
+      const s0 = (await req('GET', `${base()}/settings`)).body.settings;
+      const next = s0.concurrency === 3 ? 4 : 3;
+      const n0 = notices().length;
+      try {
+        assert.strictEqual(s0.running, false);
+        const conc = await asAgent(agA, 'PATCH', `${base()}/settings`, { concurrency: next });
+        assert.deepStrictEqual([conc.status, conc.body.concurrency], [200, next], JSON.stringify(conc.body));
+        for (const [body, status] of [[{ completion_mode: 'agent' }, 403], [{ concurrency: next, completion_mode: 'agent' }, 403], [{ concurrency: 6 }, 400], [{ concurrency: 2.5 }, 400], [{}, 400]]) {
+          assert.strictEqual((await asAgent(agA, 'PATCH', `${base()}/settings`, body)).status, status, JSON.stringify(body));
+        }
+        const play = await asAgent(agA, 'POST', `${base()}/runner/play`);
+        assert.deepStrictEqual([play.status, play.body.settings.running, play.body.settings.concurrency], [200, true, next]);
+        assert.strictEqual((await asAgent(agA, 'POST', `${base()}/runner/play`)).status, 200, 'already running');
+        const stop = await asAgent(agA, 'POST', `${base()}/runner/stop`);
+        assert.deepStrictEqual([stop.status, card(c.body.id).status], [403, 'running'], 'stop stays the owner\'s');
+        assert.strictEqual((await asAgent(agOut, 'POST', `${base()}/runner/pause`)).status, 403, 'agent of another room');
+        assert.strictEqual((await asAgent(agOut, 'PATCH', `${base()}/settings`, { concurrency: 1 })).status, 403, 'agent of another room');
+        const pause = await asAgent(agA, 'POST', `${base()}/runner/pause`);
+        assert.deepStrictEqual([pause.status, pause.body.settings.running, pause.body.counts.running], [200, false, 1]);
+        const expected = [`${name} changed the task runner concurrency ${s0.concurrency} → ${next} · tasks`, `${name} started the task runner · tasks`, `${name} paused the task runner · tasks`];
+        assert.deepStrictEqual(notices().slice(n0), expected, 'one notice per real agent change');
+        assert.ok(await waitFor(() => frames.find(f => f.type === 'message_new' && f.message.content === expected[2] && f.message.state === 'system_event')), 'live to the owner');
+        const feed = (await req('GET', `/api/rooms/${roomId}/messages?limit=50`)).body.map(m => m.content);
+        assert.ok(expected.every(e => feed.includes(e)), 'kept by the feed filter');
+        // The owner's own changes post nothing.
+        assert.strictEqual((await req('PATCH', `${base()}/settings`, { concurrency: s0.concurrency })).status, 200);
+        assert.strictEqual((await req('POST', `${base()}/runner/play`)).status, 200);
+        assert.strictEqual((await req('POST', `${base()}/runner/pause`)).status, 200);
+        assert.strictEqual(notices().length, n0 + 3);
+        // Archived: an agent may pause a runner left on, not play it or change the concurrency.
+        assert.strictEqual((await req('POST', `${base()}/runner/play`)).status, 200);
+        assert.strictEqual((await req('PATCH', `/api/rooms/${roomId}`, { archived: true })).status, 200);
+        try {
+          assert.strictEqual((await asAgent(agA, 'POST', `${base()}/runner/play`)).status, 423);
+          assert.strictEqual((await asAgent(agA, 'PATCH', `${base()}/settings`, { concurrency: next })).status, 423);
+          const ap = await asAgent(agA, 'POST', `${base()}/runner/pause`);
+          assert.deepStrictEqual([ap.status, ap.body.settings?.running], [200, false]);
+        } finally { await req('PATCH', `/api/rooms/${roomId}`, { archived: false }); }
+        assert.strictEqual(notices().at(-1), `${name} paused the task runner · tasks`);
+      } finally {
+        await req('POST', `${base()}/runner/stop`);
+        await req('PATCH', `${base()}/settings`, { concurrency: s0.concurrency });
+        await req('DELETE', `${base()}/${c.body.id}`);
+      }
     });
 
     await test('Tasks — archived room: writes and play 423, pause / stop still work, owner still reads', async () => {
@@ -31446,7 +31648,7 @@ async function run() {
       'mcp_catalog', 'mcp_server_add', 'mcp_server_list', 'mcp_server_update',
       'skill_create', 'skill_delete', 'skill_get', 'skill_import_git', 'skill_list', 'skill_source_check', 'skill_source_detach', 'skill_source_update', 'skill_update', 'skill_use',
       'sub_agent_avatar_set', 'sub_agent_create', 'sub_agent_delete', 'sub_agent_link', 'sub_agent_list', 'sub_agent_memory_get', 'sub_agent_memory_set', 'sub_agent_trigger', 'sub_agent_unlink', 'sub_agent_update',
-      'task_block', 'task_comment', 'task_complete', 'task_create', 'task_delete', 'task_fail', 'task_get', 'task_list', 'task_move', 'task_retry', 'task_update',
+      'task_block', 'task_comment', 'task_complete', 'task_create', 'task_delete', 'task_fail', 'task_get', 'task_list', 'task_move', 'task_retry', 'task_runner', 'task_update',
       'thread_complete', 'thread_read', 'threads_list'].map(n => `stoa__${n}`).sort();
     // Built-ins a sub-agent session sees: the config-changing ones are hidden from it (availableTo).
     const SUB_SESSION_TOOLS = ['automation_list', 'connection_list', 'connection_messages_read', 'knowledge_add', 'knowledge_document_delete', 'knowledge_documents_list', 'knowledge_search', 'message_send', 'messages_read', 'room_memory_get', 'room_system_prompt_get', 'rooms_list',
@@ -33679,6 +33881,32 @@ async function run() {
       assert.strictEqual(mDb.prepare('SELECT system_prompt FROM actors WHERE id=?').get(agA.actorId).system_prompt, promptBefore);
       assert.strictEqual(mDb.prepare('SELECT COUNT(*) n FROM sub_agents WHERE parent_actor_id=?').get(agA.actorId).n, subsBefore);
       assert.ok(mDb.prepare('SELECT 1 FROM sub_agents WHERE id=?').get(sub.id), 'still there');
+    });
+
+    await test('MCP stoa__task_runner — over the gateway: concurrency + play on the session room, notice names agent / sub-agent, 400 without arguments, other room untouched', async () => {
+      const settings = (rid) => mDb.prepare('SELECT concurrency, running FROM room_task_settings WHERE room_id=?').get(rid) || { concurrency: 1, running: 0 };
+      const notices = (rid, sinceId) => mDb.prepare("SELECT content FROM messages WHERE room_id=? AND id>? AND state='system_event' AND content LIKE '% · tasks' ORDER BY id").all(rid, sinceId).map(m => m.content);
+      const since = mDb.prepare('SELECT COALESCE(MAX(id), 0) AS id FROM messages').get().id;
+      const name = mDb.prepare('SELECT name FROM actors WHERE id=?').get(agA.actorId).name;
+      const before = settings(roomA).concurrency, bBefore = settings(roomB);
+      const next = before === 2 ? 3 : 2;
+      try {
+        assert.strictEqual(await stoaErr(tokA, 'task_runner'), 'action or concurrency required');
+        assert.strictEqual(await stoaErr(tokA, 'task_runner', { action: 'stop' }), 'action must be one of play, pause');
+        const r = await stoaOk(tokA, 'task_runner', { concurrency: next });
+        assert.deepStrictEqual([r.settings.room_id, r.settings.concurrency, typeof r.counts.backlog], [roomA, next, 'number']);
+        assert.deepStrictEqual([lastCall().tool, lastCall().status], ['task_runner', 'ok']);
+        const p = await stoaOk(tokSub, 'task_runner', { action: 'play' });
+        assert.deepStrictEqual([p.settings.room_id, p.settings.running, p.settings.idle_reason], [roomA, false, 'empty'], 'room A has no Backlog card');
+        assert.deepStrictEqual(notices(roomA, since), [
+          `${name} changed the task runner concurrency ${before} → ${next} · tasks`,
+          `${name} (sub-agent mcpsub) started the task runner · nothing to run · tasks`,
+        ]);
+        assert.deepStrictEqual([settings(roomB), notices(roomB, since)], [bBefore, []], 'room B: the token decides the room');
+      } finally {
+        await req('POST', `/api/rooms/${roomA}/tasks/runner/stop`);
+        await req('PATCH', `/api/rooms/${roomA}/tasks/settings`, { concurrency: before });
+      }
     });
 
     await test('MCP stoa tools — room memory: set/get round-trip with REST, budget enforced, other room isolated', async () => {

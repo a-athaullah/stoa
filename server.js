@@ -2027,7 +2027,7 @@ const mcpGateway = createMcpGateway({
   db, upstreams: mcpUpstreams, encrypt: mcpCredentials.encrypt, decrypt: mcpCredentials.decrypt, version: require('./package.json').version,
   builtinTools: [
     ...scheduleMcpTools(roomSchedules),
-    ...taskMcpTools(roomTasks),
+    ...taskMcpTools(roomTasks, roomTasksRunner),
     // Venice image tools follow the session's run model (lib/venice-images.js); mcpGateway is only read once a session asks.
     ...veniceImageTools({
       db, platforms: () => getParsedSetting('ai_platforms') ?? [], platformKeys: getPlatKeys,
@@ -3121,7 +3121,8 @@ const server = http.createServer(async (req, res) => {
   // Human session or agent secret. Logic lives in lib/room-tasks.js (shared with the stoa__task_* MCP
   // tools) and lib/room-tasks-runner.js: an agent must be a participant (a sub-agent: linked to the
   // room), a card id only resolves inside its room, writes on an archived room answer 423 (except runner
-  // pause / stop), and only the owner drives the runner (play / pause / stop / concurrency).
+  // pause / stop). Play / pause / concurrency: owner or agent (owner decision 2026-12-02, task #50); stop
+  // and completion_mode: owner only.
   const tasksMatch = url.pathname.match(/^\/api\/rooms\/(\d+)\/tasks(?:\/(settings|stats|runner\/(?:play|pause|stop)|\d+(?:\/(?:move|complete|block|fail|retry|comments))?))?$/);
   if (tasksMatch) {
     const roomId = parseInt(tasksMatch[1]);

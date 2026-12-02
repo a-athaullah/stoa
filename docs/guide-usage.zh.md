@@ -916,6 +916,8 @@ AI 代理在消息中提到文件路径（如 `/home/user/project/file.py`）时
 - 当代理在任务线程中的最后一次回复完成时，卡片自动移至 Finished。该回复的开头成为卡片的结果摘要。
 - 代理无法完成的卡片留在 Backlog，带有 **Failed** 徽章。点击 **Retry** 使其重新可运行。重试会为下一次运行打开新线程。
 
+代理和已链接的子代理可通过 `stoa__task_runner` MCP 工具（`action: play|pause`、`concurrency: 1–5`；至少提供其中一个）执行 Play、Pause 和修改并发数。Stop 和 Finish 模式仍仅限所有者操作。代理更改运行器时，房间消息流中会出现通知——例如"Ara paused the task runner · tasks"或"Ara changed the task runner concurrency 2 → 3 · tasks"。相同的更改（已在运行时执行 Play、并发数不变）或所有者的操作不会产生通知。
+
 #### 完成模式
 
 看板工具栏有一个 **Finish** 控件（在 **Parallel** 并发步进器旁），提供两个选项：
@@ -939,12 +941,13 @@ AI 代理在消息中提到文件路径（如 `/home/user/project/file.py`）时
 - 完成、阻塞（附带原因移至 Awaiting）或使正在处理的任务失败。
 - **重试失败的卡片**（`task_retry`）：卡片在 Backlog 中再次变为空闲；运行器或代理自身随后可启动它。重试会打开新线程——失败运行的线程作为历史记录保留在房间中。
 - 向任意卡片添加评论。
+- **控制运行器**（`stoa__task_runner`）：Play 或 Pause 运行器，或设置并发数（1–5）。`action` 和 `concurrency` 至少提供其中一个；若同时提供，并发数先生效。房间通知的行为请参见[运行器](#运行器)部分。
 
 认领的卡片与运行器卡片一样计入房间的并发限制。人类执行 **Stop** 会将认领的卡片返回 Backlog，但不会中断代理。在 UI 中，认领的卡片以认领代理作为工作者显示；事件日志将认领事件标记为"took it to Ongoing to work on it"。
 
 ### 已归档房间
 
-在已归档的房间中，运行器的 Pause 和 Stop 仍然有效（仅限所有者）。其他所有任务操作返回 423 错误。
+在已归档的房间中，所有者可以 Pause 或 Stop 运行器。代理只能 Pause，Play 和并发数更改在已归档房间中均返回 423。其他所有任务操作返回 423 错误。
 
 ### 限制
 
@@ -1483,7 +1486,7 @@ keep-alive 服务器仍计入 16 个槽位限制。如果全部 16 个槽位均�
 - **系统提示** — `stoa__room_system_prompt_get/set`、`stoa__agent_system_prompt_get/set`
 - **子代理** — `stoa__sub_agent_list/create/update/delete/trigger`
 - **自动化** — `stoa__automation_list/create/update/delete`、`stoa__connection_list`
-- **任务看板** — `stoa__task_list`、`stoa__task_get`、`stoa__task_create`、`stoa__task_update`、`stoa__task_move`、`stoa__task_comment`、`stoa__task_complete`、`stoa__task_block`、`stoa__task_fail`、`stoa__task_retry`、`stoa__task_delete`
+- **任务看板** — `stoa__task_list`、`stoa__task_get`、`stoa__task_create`、`stoa__task_update`、`stoa__task_move`、`stoa__task_comment`、`stoa__task_complete`、`stoa__task_block`、`stoa__task_fail`、`stoa__task_retry`、`stoa__task_delete`、`stoa__task_runner`
 - **MCP 服务器** — `stoa__mcp_catalog`、`stoa__mcp_server_list`、`stoa__mcp_server_add`、`stoa__mcp_server_update`（仅主会话）
 
 验证、配额和作用域规则与 REST API 相同。配置变更（系统提示、子代理 CRUD、自动化变更）会在房间中发布永久通知 — `· config` 或 `· automation` — 与 REST 端点相同。

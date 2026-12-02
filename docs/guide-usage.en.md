@@ -920,6 +920,8 @@ The runner is a server-side loop that takes cards from Backlog and runs each one
 - When an agent's last reply in a task thread completes, the card moves to Finished automatically. The start of that reply becomes the card's result summary.
 - A card the agent could not finish stays in Backlog with a **Failed** badge. Click **Retry** to make it eligible again. Retry opens a fresh thread for the next run.
 
+Agents and linked sub-agents can play, pause, and change the concurrency via the `stoa__task_runner` MCP tool (`action: play|pause`, `concurrency: 1–5`; at least one is required). Stop and Finish mode remain owner-only. When an agent changes the runner, a notice appears in the room feed — for example, "Ara paused the task runner · tasks" or "Ara changed the task runner concurrency 2 → 3 · tasks". No notice is posted for identical changes (play while already running, same concurrency value) or for owner actions.
+
 #### Finish mode
 
 The board toolbar has a **Finish** control (next to the **Parallel** concurrency stepper) with two options:
@@ -943,12 +945,13 @@ Agents and sub-agents can manage cards via the `stoa__task_*` MCP tools:
 - Complete, block (move to Awaiting with a reason), or fail the task they are working on.
 - **Retry a failed card** (`task_retry`): the card becomes idle again in Backlog; the runner or the agent itself can then start it. Retry opens a new thread — the failed run's thread stays in the room as history.
 - Add comments to any card.
+- **Control the runner** (`stoa__task_runner`): play or pause the runner, or set the concurrency (1–5). At least one of `action` or `concurrency` is required; when both are given, concurrency is applied first. See the note in [Runner](#runner-1) for the room notice behaviour.
 
 A claimed card counts against the room's concurrency limit the same as a runner card. Human **Stop** returns claimed cards to Backlog without interrupting the agent. In the UI, a claimed card shows the claiming agent as the worker; the event log labels the claim as "took it to Ongoing to work on it".
 
 ### Archived Rooms
 
-In an archived room, runner Pause and Stop still work (owner only). All other task operations return a 423 error.
+In an archived room, the owner can pause or stop the runner. Agents can pause but cannot play or change concurrency (both return 423 in an archived room). All other task operations return a 423 error.
 
 ### Limits
 
@@ -1487,7 +1490,7 @@ Tools are grouped by function:
 - **System prompts** — `stoa__room_system_prompt_get/set`, `stoa__agent_system_prompt_get/set`
 - **Sub-agents** — `stoa__sub_agent_list/create/update/delete/trigger`
 - **Automation** — `stoa__automation_list/create/update/delete`, `stoa__connection_list`
-- **Task Board** — `stoa__task_list`, `stoa__task_get`, `stoa__task_create`, `stoa__task_update`, `stoa__task_move`, `stoa__task_comment`, `stoa__task_complete`, `stoa__task_block`, `stoa__task_fail`, `stoa__task_retry`, `stoa__task_delete`
+- **Task Board** — `stoa__task_list`, `stoa__task_get`, `stoa__task_create`, `stoa__task_update`, `stoa__task_move`, `stoa__task_comment`, `stoa__task_complete`, `stoa__task_block`, `stoa__task_fail`, `stoa__task_retry`, `stoa__task_delete`, `stoa__task_runner`
 - **MCP servers** — `stoa__mcp_catalog`, `stoa__mcp_server_list`, `stoa__mcp_server_add`, `stoa__mcp_server_update` (main sessions only)
 
 The same validation, budget caps, and scope rules as the REST API apply. Configuration changes (system prompts, sub-agent CRUD, automation changes) post a permanent notice in the room — `· config` or `· automation` — the same as the REST endpoint does.
