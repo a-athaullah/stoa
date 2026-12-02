@@ -3319,6 +3319,78 @@ async function runAsyncUnitTests() {
     }
   });
 
+  // lib/compact-trie.js (task #51): must answer exactly what transformers.js' CharTrie answers.
+  {
+    // Reference: the library's CharTrie (transformers.js 4.3.1), copied so the test does not depend
+    // on its internals.
+    class RefTrie {
+      constructor(texts) { this.root = { leaf: false, kids: new Map() }; for (const t of texts) this.push(t); }
+      push(text) {
+        let node = this.root;
+        for (const ch of text) {
+          let child = node.kids.get(ch);
+          if (!child) { child = { leaf: false, kids: new Map() }; node.kids.set(ch, child); }
+          node = child;
+        }
+        node.leaf = true;
+      }
+      *common_prefix_search(chars, start = 0) {
+        let node = this.root, prefix = '';
+        for (let i = start; i < chars.length; ++i) {
+          prefix += chars[i];
+          node = node.kids.get(chars[i]);
+          if (!node) return;
+          if (node.leaf) yield prefix;
+        }
+      }
+    }
+    const VOCAB = ['<unk>', '▁', '▁a', '▁ab', '▁abc', 'a', 'ab', 'abcd', 'b', 'bc', 'c', 'é', 'e', 'é', '🙂', '🙂🙂', '▁🙂',
+      '👨‍👩‍👧', '👨', '‍', 'こん', 'こんにちは', 'に', '你好', '你', '\ud800', 'x\ud800'];
+    const mkModel = () => ({ trie: new RefTrie(VOCAB), tokens_to_ids: new Map(VOCAB.map((t, i) => [t, i])) });
+
+    await uta('compact trie — identical prefixes in identical order to CharTrie, any start offset, emoji/ZWJ/combining marks/lone surrogates', async () => {
+      const { compactUnigramTrie } = require('./lib/compact-trie');
+      const ref = new RefTrie(VOCAB);
+      const model = mkModel();
+      assert.strictEqual(compactUnigramTrie(model), true);
+      assert.ok(!(model.trie instanceof RefTrie), 'trie replaced');
+      const sentences = ['▁abcd▁ab', '▁🙂🙂🙂x', 'éé e', '👨‍👩‍👧👨', 'こんにちは你好世界', 'abc\ud800x\ud800', '', 'zzz', '▁a▁abc'];
+      const alphabet = ['▁', 'a', 'b', 'c', 'd', 'é', 'e', '́', '🙂', '👨', '‍', '👩', 'こ', 'ん', 'に', '你', '好', '\ud800', 'x'];
+      let seed = 7;
+      const rnd = n => { seed = (seed * 1103515245 + 12345) % 2147483648; return seed % n; };
+      for (let i = 0; i < 300; i++) sentences.push(Array.from({ length: 1 + rnd(14) }, () => alphabet[rnd(alphabet.length)]).join(''));
+      let yielded = 0;
+      for (const s of sentences) {
+        const chars = Array.from(s);
+        for (let start = 0; start <= chars.length; start++) {
+          const want = [...ref.common_prefix_search(chars, start)];
+          assert.deepStrictEqual([...model.trie.common_prefix_search(chars, start)], want, `${JSON.stringify(s)} @${start}`);
+          yielded += want.length;
+        }
+        assert.deepStrictEqual([...model.trie.common_prefix_search(chars)], [...ref.common_prefix_search(chars)], 'default start = 0');
+      }
+      assert.ok(yielded > 500, `comparison is not vacuous (${yielded} tokens yielded)`);
+      assert.deepStrictEqual([...model.trie.common_prefix_search(Array.from('▁abcd'), 0)], ['▁', '▁a', '▁ab', '▁abc'], 'prefix that is also a token: shortest first');
+      assert.deepStrictEqual([...model.trie.common_prefix_search(Array.from('▁🙂🙂'), 1)], ['🙂', '🙂🙂'], 'astral code points');
+    });
+
+    await uta('compact trie — chars elements that are not one code point end the walk like CharTrie; unknown model shapes are left untouched', async () => {
+      const { compactUnigramTrie } = require('./lib/compact-trie');
+      const ref = new RefTrie(VOCAB);
+      const model = mkModel();
+      compactUnigramTrie(model);
+      for (const chars of [['a', 'bc'], ['ab'], ['', 'a'], ['🙂🙂'], ['e', '́'], ['a', 'b', 'c', 'd']]) {
+        assert.deepStrictEqual([...model.trie.common_prefix_search(chars, 0)], [...ref.common_prefix_search(chars, 0)], JSON.stringify(chars));
+      }
+      assert.deepStrictEqual([...model.trie.common_prefix_search(['a', 'bc'], 0)], ['a'], 'multi-char element stops the walk');
+      for (const bad of [undefined, null, {}, { trie: {}, tokens_to_ids: new Map() }, { trie: new RefTrie(['a']), tokens_to_ids: { a: 0 } }, { tokens_to_ids: new Map([['a', 0]]) }]) {
+        const before = bad && bad.trie;
+        assert.strictEqual(compactUnigramTrie(bad), false, JSON.stringify(bad));
+        if (bad) assert.strictEqual(bad.trie, before, 'trie not replaced');
+      }
+    });
+  }
+
   await uta('createSemanticIndex — worker that cannot start → state failed, search resolves null (keyword fallback)', async () => {
     const Database = require('better-sqlite3');
     const { createSemanticIndex } = require('./lib/semantic-index');
