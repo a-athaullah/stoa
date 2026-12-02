@@ -359,8 +359,16 @@ Reasoning models on `openai_chat` platforms (Venice, Gemini/DeepSeek/OpenRouter-
 
 ---
 
-### 7. Task Board — Runner Controls Are Human-Only; Agents Start and Confirm Cards Themselves
-**Decision (2026-11-12):** Runner play/pause/stop and changing concurrency are HTTP-only and check `isHuman(who)` in `lib/room-tasks.js` / `lib/room-tasks-runner.js`. They are not exposed as MCP tools at all — there is no tool to block per-agent.
+### 7. Task Board — Stop and completion_mode Are Human-Only; Agents Play/Pause, Set Concurrency, Start and Confirm Cards
+**Decision (2026-11-12, superseded in part on 2026-12-02):** Runner play/pause/stop and changing concurrency were HTTP-only and human-only (`isHuman(who)`), with no MCP tool.
+
+**Owner decision (2026-12-02, task #50):** agents may play and pause the runner and change its concurrency: MCP `stoa__task_runner` (`action: play | pause`, `concurrency: 1-5`, at least one; concurrency applied first) and the agent-secret REST routes `POST /tasks/runner/(play|pause)` + `PATCH /tasks/settings` (`lib/agent-scope.js`). Both paths run the same `runner.play/pause` and `core.updateSettings`. Still human-only:
+- Stop (`runner.stop` → 403; `/tasks/runner/stop` is absent from the agent scope): it aborts running turns, other agents' work included.
+- `completion_mode` (`updateSettings` → 403 for an agent, even with a valid concurrency in the same body): it decides how an agent's own runs end.
+
+Each agent change posts a `system_event` notice ending in ` · tasks` (kept by the feed/history filters in `lib/room-messages.js`), e.g. `A (sub-agent probe) paused the task runner · tasks`. The name comes from the caller's ids: its participant row (`actor_id`) and its own sub-agent (`sub_agent_id` + `parent_actor_id`), never a lookup by name. No notice for the owner (it made the change) or when nothing changed (play while running, pause while paused, the same concurrency).
+
+Archived room: play / concurrency → 423 for everyone; pause stays allowed (halt flag) for the owner and agents; stop for the owner only.
 
 **Owner decision (2026-11-12, after #250):** agents may do the rest. An agent moves an idle Backlog card to `ongoing` to work on it itself (`claim()`: event `claimed`, `claimed_by_actor_id` / `claimed_by_sub_agent_id`, no thread), and moves a card out of Awaiting (event `confirmed` with the agent as actor). The owner still starts cards only with Play (a human move to `ongoing` → 409); the UI drag is unchanged.
 
@@ -371,7 +379,7 @@ Reasoning models on `openai_chat` platforms (Venice, Gemini/DeepSeek/OpenRouter-
 - A running card moved by the agent working on it: `finished` = complete, `awaiting` = block, `backlog` = release (claimed cards only; a runner run would be picked again at once).
 - Retry of a failed card is open to any room participant, human or agent (HTTP `retry` + MCP `stoa__task_retry`, both `core.retry`). Not limited to the agent that failed it: the card is idle afterwards and nobody works on it yet.
 
-**Implication:** An agent that tries to call `POST /api/rooms/:id/tasks/runner/play` with agent credentials gets 403.
+**Implication:** An agent that tries to call `POST /api/rooms/:id/tasks/runner/stop` with agent credentials gets 403; play / pause / concurrency succeed and leave a ` · tasks` notice.
 
 ---
 
