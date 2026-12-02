@@ -7909,6 +7909,36 @@ process.stdin.on('end', () => process.exit(0));
       } finally { w.close(); }
     });
 
+    await uta('Tasks runner agent — play notice tells what it achieved: nothing to run / only blocked / idle error vs a plain "started" once a card runs (QA N1)', async () => {
+      const w = world();
+      try {
+        const texts = () => runnerNotices(w).map(n => n.content);
+        let r = w.runner.play(10, AG).body;
+        assert.deepStrictEqual([r.settings.running, r.settings.idle_reason], [false, 'empty']);
+        const a = mk(w, 'A', { col: 'awaiting', await_reason: 'ok?' });
+        mk(w, 'B', { blocked_by: [a.id] });
+        r = w.runner.play(10, SUB).body;
+        assert.deepStrictEqual([r.settings.running, r.settings.idle_reason], [false, 'blocked']);
+        const c = mk(w, 'C');
+        w.deps.online.delete(2);
+        r = w.runner.play(10, AG).body;
+        assert.deepStrictEqual([r.settings.running, r.settings.idle_reason], [false, 'error']);
+        w.deps.online.add(2);
+        r = w.runner.play(10, AG).body;
+        assert.deepStrictEqual([r.settings.running, r.counts.running, w.tasks.get(10, c.id).body.status], [true, 1, 'running']);
+        assert.strictEqual(w.runner.play(10, AG).status, 200, 'play while running');
+        assert.deepStrictEqual(texts(), [
+          'A started the task runner · nothing to run · tasks',
+          'A (sub-agent probe) started the task runner · only blocked or awaiting cards left · tasks',
+          `A started the task runner · idle: task #${c.seq}: agent is offline · tasks`,
+          'A started the task runner · tasks',
+        ], 'each play from idle posts once; the suffix follows the idle reason after the tick');
+        w.runner.stop(10, H);
+        w.runner.play(10, H);
+        assert.strictEqual(runnerNotices(w).length, 4, 'owner play: still no notice');
+      } finally { w.close(); }
+    });
+
     await uta('Tasks runner — turns itself off: empty / blocked / error (offline agent, archived room, no target), respects thread limit', async () => {
       const w = world();
       try {
@@ -33867,10 +33897,10 @@ async function run() {
         assert.deepStrictEqual([r.settings.room_id, r.settings.concurrency, typeof r.counts.backlog], [roomA, next, 'number']);
         assert.deepStrictEqual([lastCall().tool, lastCall().status], ['task_runner', 'ok']);
         const p = await stoaOk(tokSub, 'task_runner', { action: 'play' });
-        assert.strictEqual(p.settings.room_id, roomA);
+        assert.deepStrictEqual([p.settings.room_id, p.settings.running, p.settings.idle_reason], [roomA, false, 'empty'], 'room A has no Backlog card');
         assert.deepStrictEqual(notices(roomA, since), [
           `${name} changed the task runner concurrency ${before} → ${next} · tasks`,
-          `${name} (sub-agent mcpsub) started the task runner · tasks`,
+          `${name} (sub-agent mcpsub) started the task runner · nothing to run · tasks`,
         ]);
         assert.deepStrictEqual([settings(roomB), notices(roomB, since)], [bBefore, []], 'room B: the token decides the room');
       } finally {
