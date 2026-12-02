@@ -3319,6 +3319,167 @@ async function runAsyncUnitTests() {
     }
   });
 
+  // lib/compact-trie.js (task #51): must answer exactly what transformers.js' CharTrie answers.
+  {
+    // Reference: the library's CharTrie (transformers.js 4.3.1), copied so the test does not depend
+    // on its internals.
+    class RefTrie {
+      constructor(texts) { this.root = { leaf: false, kids: new Map() }; for (const t of texts) this.push(t); }
+      push(text) {
+        let node = this.root;
+        for (const ch of text) {
+          let child = node.kids.get(ch);
+          if (!child) { child = { leaf: false, kids: new Map() }; node.kids.set(ch, child); }
+          node = child;
+        }
+        node.leaf = true;
+      }
+      *common_prefix_search(chars, start = 0) {
+        let node = this.root, prefix = '';
+        for (let i = start; i < chars.length; ++i) {
+          prefix += chars[i];
+          node = node.kids.get(chars[i]);
+          if (!node) return;
+          if (node.leaf) yield prefix;
+        }
+      }
+    }
+    const VOCAB = ['<unk>', '▁', '▁a', '▁ab', '▁abc', 'a', 'ab', 'abcd', 'b', 'bc', 'c', 'é', 'e', 'é', '🙂', '🙂🙂', '▁🙂',
+      '👨‍👩‍👧', '👨', '‍', 'こん', 'こんにちは', 'に', '你好', '你', '\ud800', 'x\ud800'];
+    const mkModel = () => ({ trie: new RefTrie(VOCAB), tokens_to_ids: new Map(VOCAB.map((t, i) => [t, i])) });
+
+    await uta('compact trie — identical prefixes in identical order to CharTrie, any start offset, emoji/ZWJ/combining marks/lone surrogates', async () => {
+      const { compactUnigramTrie } = require('./lib/compact-trie');
+      const ref = new RefTrie(VOCAB);
+      const model = mkModel();
+      assert.strictEqual(compactUnigramTrie(model), true);
+      assert.ok(!(model.trie instanceof RefTrie), 'trie replaced');
+      const sentences = ['▁abcd▁ab', '▁🙂🙂🙂x', 'éé e', '👨‍👩‍👧👨', 'こんにちは你好世界', 'abc\ud800x\ud800', '', 'zzz', '▁a▁abc'];
+      const alphabet = ['▁', 'a', 'b', 'c', 'd', 'é', 'e', '́', '🙂', '👨', '‍', '👩', 'こ', 'ん', 'に', '你', '好', '\ud800', 'x'];
+      let seed = 7;
+      const rnd = n => { seed = (seed * 1103515245 + 12345) % 2147483648; return seed % n; };
+      for (let i = 0; i < 300; i++) sentences.push(Array.from({ length: 1 + rnd(14) }, () => alphabet[rnd(alphabet.length)]).join(''));
+      let yielded = 0;
+      for (const s of sentences) {
+        const chars = Array.from(s);
+        for (let start = 0; start <= chars.length; start++) {
+          const want = [...ref.common_prefix_search(chars, start)];
+          assert.deepStrictEqual([...model.trie.common_prefix_search(chars, start)], want, `${JSON.stringify(s)} @${start}`);
+          yielded += want.length;
+        }
+        assert.deepStrictEqual([...model.trie.common_prefix_search(chars)], [...ref.common_prefix_search(chars)], 'default start = 0');
+      }
+      assert.ok(yielded > 500, `comparison is not vacuous (${yielded} tokens yielded)`);
+      assert.deepStrictEqual([...model.trie.common_prefix_search(Array.from('▁abcd'), 0)], ['▁', '▁a', '▁ab', '▁abc'], 'prefix that is also a token: shortest first');
+      assert.deepStrictEqual([...model.trie.common_prefix_search(Array.from('▁🙂🙂'), 1)], ['🙂', '🙂🙂'], 'astral code points');
+    });
+
+    await uta('compact trie — chars elements that are not one code point end the walk like CharTrie; unknown model shapes are left untouched', async () => {
+      const { compactUnigramTrie } = require('./lib/compact-trie');
+      const ref = new RefTrie(VOCAB);
+      const model = mkModel();
+      compactUnigramTrie(model);
+      for (const chars of [['a', 'bc'], ['ab'], ['', 'a'], ['🙂🙂'], ['e', '́'], ['a', 'b', 'c', 'd']]) {
+        assert.deepStrictEqual([...model.trie.common_prefix_search(chars, 0)], [...ref.common_prefix_search(chars, 0)], JSON.stringify(chars));
+      }
+      assert.deepStrictEqual([...model.trie.common_prefix_search(['a', 'bc'], 0)], ['a'], 'multi-char element stops the walk');
+      for (const bad of [undefined, null, {}, { trie: {}, tokens_to_ids: new Map() }, { trie: new RefTrie(['a']), tokens_to_ids: { a: 0 } }, { tokens_to_ids: new Map([['a', 0]]) }]) {
+        const before = bad && bad.trie;
+        assert.strictEqual(compactUnigramTrie(bad), false, JSON.stringify(bad));
+        if (bad) assert.strictEqual(bad.trie, before, 'trie not replaced');
+      }
+    });
+  }
+
+  // lib/semantic-worker.js slot arrays (task #51): sized from the stored count, grown by 25%.
+  // Drives the real worker (hash backend) over a temp DB file, past its boot capacity.
+  {
+    const fsS = require('fs'), osS = require('os'), pathS = require('path');
+    const { Worker } = require('worker_threads');
+    const { HASH_MODEL } = require('./lib/semantic-index');
+    const wordOf = i => { let s = ''; do { s += String.fromCharCode(97 + (i % 26)); i = Math.floor(i / 26); } while (i); return `${s}q${s}z`; };
+    const mkWorkerEnv = (stored) => {
+      const dir = fsS.mkdtempSync(pathS.join(osS.tmpdir(), 'stoa-semw-'));
+      const dbPath = pathS.join(dir, 'w.db');
+      const Database = require('better-sqlite3');
+      const d = new Database(dbPath);
+      d.exec(fsS.readFileSync(pathS.join(__dirname, 'db', 'schema.sqlite.sql'), 'utf8'));
+      d.pragma('foreign_keys = OFF'); // messages without rooms/actors: only the worker's join matters here
+      const insMsg = d.prepare('INSERT INTO messages (id, room_id, participant_id, content) VALUES (?, ?, 1, ?)');
+      const insVec = d.prepare('INSERT INTO message_embeddings (message_id, model, vec) VALUES (?, ?, ?)');
+      d.transaction(() => { for (const s of stored) { insMsg.run(s.id, s.room_id, s.text); insVec.run(s.id, s.model || HASH_MODEL, s.vec); } })();
+      d.close();
+      const w = new Worker(pathS.join(__dirname, 'lib', 'semantic-worker.js'), { workerData: { dbPath, model: HASH_MODEL, backend: 'hash', modelDir: null, threads: 1 } });
+      let seq = 0;
+      const waiters = new Map();
+      let ready;
+      const readyP = new Promise((res, rej) => { ready = { res, rej }; });
+      w.on('message', m => {
+        if (m.type === 'ready') return ready.res(m);
+        if (m.type === 'fatal') return ready.rej(new Error(m.error));
+        const p = waiters.get(m.id);
+        if (p) { waiters.delete(m.id); p(m); }
+      });
+      const call = (msg) => new Promise((res, rej) => {
+        const id = ++seq;
+        const t = setTimeout(() => { waiters.delete(id); rej(new Error(`worker timeout on ${msg.type}`)); }, 30000);
+        waiters.set(id, m => { clearTimeout(t); res(m); });
+        w.postMessage({ ...msg, id });
+      });
+      const close = async () => { await w.terminate(); fsS.rmSync(dir, { recursive: true, force: true }); };
+      return { w, readyP, call, close };
+    };
+    const vecBlob = async (text) => {
+      const env = mkWorkerEnv([]);
+      try { await env.readyP; const r = await env.call({ type: 'vectors', texts: [text], passage: true }); const v = r.vecs[0]; return Buffer.from(v.buffer, v.byteOffset, v.byteLength); }
+      finally { await env.close(); }
+    };
+
+    await uta('semantic worker — past its boot capacity: stored + new vectors all searchable, room filter and forget still exact', async () => {
+      const stored = [];
+      for (let i = 0; i < 3; i++) stored.push({ id: 1 + i, room_id: 100 + i, text: `stored ${wordOf(9000 + i)}`, vec: await vecBlob(`stored ${wordOf(9000 + i)}`) });
+      stored.push({ id: 50, room_id: 100, text: 'other model', vec: await vecBlob('other model'), model: 'some-other-model' });
+      stored.push({ id: 51, room_id: 100, text: 'short blob', vec: Buffer.alloc(8) });
+      const env = mkWorkerEnv(stored);
+      try {
+        const rd = await env.readyP;
+        assert.strictEqual(rd.count, 3, 'only this model\'s full-size vectors are loaded');
+        const boot = await env.call({ type: 'memory' });
+        assert.deepStrictEqual([boot.size, boot.capacity], [3, 4 + 2048], 'boot capacity = stored count (the short blob is counted, then skipped) + headroom, not a power of two');
+        assert.ok(boot.usage.heapUsed > 0 && boot.usage.rss >= boot.usage.heapUsed, JSON.stringify(boot.usage));
+        const N = 2300; // > 3 stored + 2048 headroom: forces at least one grow
+        const items = Array.from({ length: N }, (_, i) => ({ id: 1000 + i, room_id: 200 + (i % 3), text: `msg ${wordOf(i)}` }));
+        const emb = await env.call({ type: 'embed', items });
+        assert.strictEqual(emb.results.length, N);
+        assert.ok(emb.results.every(r => r.vec instanceof Float32Array), 'every item embedded');
+        const grown = await env.call({ type: 'memory' });
+        assert.deepStrictEqual([grown.size, grown.capacity], [N + 3, 2052 + 1024], 'full at 2052 → +1024 (25% of 2052 is less), not 4104');
+        const top = async (text, rooms = null, k = 3) => env.call({ type: 'search', text, rooms, k });
+        for (const [text, id] of [[`stored ${wordOf(9000)}`, 1], [`stored ${wordOf(9002)}`, 3], [`msg ${wordOf(0)}`, 1000], [`msg ${wordOf(2050)}`, 3050], [`msg ${wordOf(N - 1)}`, 1000 + N - 1]]) {
+          const r = await top(text);
+          assert.strictEqual(r.ids[0], id, `${text} → ${id}, got ${r.ids}`);
+          assert.ok(r.scores[0] > 0.999, `exact text scores ~1 (${r.scores[0]})`);
+        }
+        const all = await top('msg', null, 100000);
+        assert.strictEqual(all.ids.length, N + 3, 'every slot searched once, no zero-filled spare slots');
+        assert.strictEqual(new Set(all.ids).size, N + 3);
+        const inRoom = await top(`msg ${wordOf(2101)}`, [200], 100000); // item 2101 lives in room 201
+        assert.ok(!inRoom.ids.includes(3101), 'room filter excludes the match from another room');
+        assert.strictEqual(inRoom.ids.length, Math.ceil(N / 3), 'exactly room 200\'s vectors');
+        assert.ok(inRoom.ids.every(id => (id - 1000) % 3 === 0));
+        env.w.postMessage({ type: 'forget', ids: [3050, 1] });
+        const after = await top(`msg ${wordOf(2050)}`, null, 100000);
+        assert.ok(!after.ids.includes(3050) && !after.ids.includes(1), 'forgotten ids gone');
+        assert.strictEqual(after.ids.length, N + 1);
+        const shrunk = await env.call({ type: 'memory' });
+        assert.deepStrictEqual([shrunk.size, shrunk.capacity], [N + 1, 3076], 'forget frees slots, keeps the allocation');
+        assert.strictEqual((await top(`msg ${wordOf(N - 1)}`)).ids[0], 1000 + N - 1, 'slot moved by forget still maps to its id');
+      } finally {
+        await env.close();
+      }
+    });
+  }
+
   await uta('createSemanticIndex — worker that cannot start → state failed, search resolves null (keyword fallback)', async () => {
     const Database = require('better-sqlite3');
     const { createSemanticIndex } = require('./lib/semantic-index');
@@ -3328,6 +3489,7 @@ async function runAsyncUnitTests() {
     const idx = createSemanticIndex({ db: mem, dbPath: '/nonexistent-stoa-dir/x.db', backend: 'hash', log: { log() {}, error: m => errors.push(m) } });
     assert.strictEqual(idx.status().state, 'off');
     assert.strictEqual(await idx.search('anything'), null, 'not started → null');
+    assert.strictEqual(await idx.memory(), null, 'not started → memory null');
     idx.start();
     const end = Date.now() + 10000;
     while (idx.status().state !== 'failed' && Date.now() < end) await new Promise(r => setTimeout(r, 50));
@@ -3335,6 +3497,7 @@ async function runAsyncUnitTests() {
     assert.strictEqual(st.state, 'failed');
     assert.match(st.error, /unable to open|directory does not exist|no such file/i);
     assert.strictEqual(await idx.search('anything'), null, 'failed → null');
+    assert.strictEqual(await idx.memory(), null, 'no worker → memory null, no throw');
     assert.ok(errors.some(e => e.includes('falls back to keyword')), 'failure is logged, not swallowed');
     mem.close();
   });
@@ -18971,6 +19134,18 @@ async function run() {
       assert.ok(typeof c.ok === 'boolean', `check ${c.name}.ok should be boolean`);
       assert.ok(typeof c.fix === 'string', `check ${c.name}.fix should be string`);
     });
+  });
+  await test('GET /api/health/db — memory: main process usage + the semantic worker\'s own heap and vector slots', async () => {
+    const r = await req('GET', '/api/health/db');
+    assert.strictEqual(r.status, 200);
+    const { main, semantic } = r.body.memory;
+    for (const k of ['rss', 'heapUsed', 'heapTotal', 'external', 'arrayBuffers']) assert.strictEqual(typeof main[k], 'number', `main.${k}`);
+    assert.ok(main.rss > main.heapUsed && main.heapUsed > 0);
+    assert.ok(semantic, 'run-tests.js runs the hash backend, so the worker is up and answers');
+    assert.ok(Number.isInteger(semantic.size) && Number.isInteger(semantic.capacity) && semantic.capacity >= semantic.size + 1, JSON.stringify({ size: semantic.size, capacity: semantic.capacity }));
+    assert.ok(semantic.usage.heapUsed > 0, 'worker heap');
+    assert.notStrictEqual(semantic.usage.heapUsed, main.heapUsed, 'worker heap is its own isolate, not the main one');
+    assert.strictEqual(semantic.usage.arrayBuffers >= semantic.capacity * 384 * 4, true, 'matrix counted in the worker\'s arrayBuffers');
   });
   await test('R26 — GET /api/health/db — unauthenticated → 401', async () => {
     const r = await rawReq('GET', '/api/health/db', null, 'application/json', { Cookie: '' });

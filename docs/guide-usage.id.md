@@ -1886,6 +1886,8 @@ Tab **Doctor** menampilkan informasi kesehatan instance Stoa kamu: integritas da
 
 **Diagnostik antrean agent** — `GET /api/health/db` menyertakan array `agent_queues` dengan status antrean setiap agent yang online: apakah agent melaporkan status antrean (`reported: true` berarti client v0.4.392+), jumlah run aktif, kedalaman antrean, dan rincian per room. `reported: false` berarti client lama yang tidak mengirim event antrean — hitungannya `null`.
 
+**Diagnostik memori** — `GET /api/health/db` juga menyertakan `memory`: `main` adalah `process.memoryUsage()` proses server (byte; `rss` mencakup seluruh proses, termasuk worker semantic search), dan `semantic` adalah `usage` milik worker semantic search sendiri (heap dan ArrayBuffer-nya) beserta `size` (jumlah vektor yang dipegang) dan `capacity` (slot yang dialokasikan, masing-masing 384 × 4 byte). `semantic` bernilai `null` kalau semantic search mati, gagal, atau worker tidak menjawab dalam 1 detik.
+
 **Timing run** — setiap pesan menyertakan timing yang dibuat server di `result_meta.timing` (hanya untuk agent dengan client v0.4.392+):
 
 | Field | Keterangan |

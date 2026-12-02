@@ -1885,6 +1885,8 @@ The **Doctor** tab shows health information about your Stoa instance: database i
 
 **Agent queue diagnostics** — `GET /api/health/db` includes an `agent_queues` array with each online agent's queue state: whether it is reporting queue status (`reported: true` means client v0.4.392+), the number of active runs, queue depth, and a per-room breakdown. `reported: false` means an older client that does not send queue events — its counts are `null`.
 
+**Memory diagnostics** — `GET /api/health/db` also includes `memory`: `main` is the server process's `process.memoryUsage()` (bytes; `rss` covers the whole process, semantic search worker included), and `semantic` is the semantic search worker's own `usage` (its heap and ArrayBuffers) with `size` (vectors held) and `capacity` (slots allocated, 384 × 4 bytes each). `semantic` is `null` when semantic search is off, failed, or the worker does not answer within 1 second.
+
 **Run timing** — each message carries server-authored timing in `result_meta.timing` (only for agents on client v0.4.392+):
 
 | Field | Description |

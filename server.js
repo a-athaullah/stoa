@@ -3816,7 +3816,10 @@ const server = http.createServer(async (req, res) => {
           rooms: q?.rooms ?? [],
         };
       });
-      return json(res, { page_count: pageCount, page_size: pageSize, size_bytes: sizeBytes, freelist_pages: freelistPages, wal_size_bytes: walSizeBytes, journal_mode: journalMode, counts, checks, agent_queues });
+      // main: this process (rss covers the semantic worker thread too); semantic: the worker's own
+      // heap and vector slots, null when it is off, failed or too busy to answer (lib/semantic-index.js).
+      const memory = { main: process.memoryUsage(), semantic: await semanticIndex.memory() };
+      return json(res, { page_count: pageCount, page_size: pageSize, size_bytes: sizeBytes, freelist_pages: freelistPages, wal_size_bytes: walSizeBytes, journal_mode: journalMode, counts, checks, agent_queues, memory });
     } catch (e) {
       return json(res, { error: e.message }, 500);
     }
