@@ -3444,11 +3444,16 @@ async function runAsyncUnitTests() {
       try {
         const rd = await env.readyP;
         assert.strictEqual(rd.count, 3, 'only this model\'s full-size vectors are loaded');
+        const boot = await env.call({ type: 'memory' });
+        assert.deepStrictEqual([boot.size, boot.capacity], [3, 4 + 2048], 'boot capacity = stored count (the short blob is counted, then skipped) + headroom, not a power of two');
+        assert.ok(boot.usage.heapUsed > 0 && boot.usage.rss >= boot.usage.heapUsed, JSON.stringify(boot.usage));
         const N = 2300; // > 3 stored + 2048 headroom: forces at least one grow
         const items = Array.from({ length: N }, (_, i) => ({ id: 1000 + i, room_id: 200 + (i % 3), text: `msg ${wordOf(i)}` }));
         const emb = await env.call({ type: 'embed', items });
         assert.strictEqual(emb.results.length, N);
         assert.ok(emb.results.every(r => r.vec instanceof Float32Array), 'every item embedded');
+        const grown = await env.call({ type: 'memory' });
+        assert.deepStrictEqual([grown.size, grown.capacity], [N + 3, 2052 + 1024], 'full at 2052 → +1024 (25% of 2052 is less), not 4104');
         const top = async (text, rooms = null, k = 3) => env.call({ type: 'search', text, rooms, k });
         for (const [text, id] of [[`stored ${wordOf(9000)}`, 1], [`stored ${wordOf(9002)}`, 3], [`msg ${wordOf(0)}`, 1000], [`msg ${wordOf(2050)}`, 3050], [`msg ${wordOf(N - 1)}`, 1000 + N - 1]]) {
           const r = await top(text);
@@ -3466,6 +3471,8 @@ async function runAsyncUnitTests() {
         const after = await top(`msg ${wordOf(2050)}`, null, 100000);
         assert.ok(!after.ids.includes(3050) && !after.ids.includes(1), 'forgotten ids gone');
         assert.strictEqual(after.ids.length, N + 1);
+        const shrunk = await env.call({ type: 'memory' });
+        assert.deepStrictEqual([shrunk.size, shrunk.capacity], [N + 1, 3076], 'forget frees slots, keeps the allocation');
         assert.strictEqual((await top(`msg ${wordOf(N - 1)}`)).ids[0], 1000 + N - 1, 'slot moved by forget still maps to its id');
       } finally {
         await env.close();
@@ -3482,6 +3489,7 @@ async function runAsyncUnitTests() {
     const idx = createSemanticIndex({ db: mem, dbPath: '/nonexistent-stoa-dir/x.db', backend: 'hash', log: { log() {}, error: m => errors.push(m) } });
     assert.strictEqual(idx.status().state, 'off');
     assert.strictEqual(await idx.search('anything'), null, 'not started → null');
+    assert.strictEqual(await idx.memory(), null, 'not started → memory null');
     idx.start();
     const end = Date.now() + 10000;
     while (idx.status().state !== 'failed' && Date.now() < end) await new Promise(r => setTimeout(r, 50));
@@ -3489,6 +3497,7 @@ async function runAsyncUnitTests() {
     assert.strictEqual(st.state, 'failed');
     assert.match(st.error, /unable to open|directory does not exist|no such file/i);
     assert.strictEqual(await idx.search('anything'), null, 'failed → null');
+    assert.strictEqual(await idx.memory(), null, 'no worker → memory null, no throw');
     assert.ok(errors.some(e => e.includes('falls back to keyword')), 'failure is logged, not swallowed');
     mem.close();
   });
@@ -19125,6 +19134,18 @@ async function run() {
       assert.ok(typeof c.ok === 'boolean', `check ${c.name}.ok should be boolean`);
       assert.ok(typeof c.fix === 'string', `check ${c.name}.fix should be string`);
     });
+  });
+  await test('GET /api/health/db — memory: main process usage + the semantic worker\'s own heap and vector slots', async () => {
+    const r = await req('GET', '/api/health/db');
+    assert.strictEqual(r.status, 200);
+    const { main, semantic } = r.body.memory;
+    for (const k of ['rss', 'heapUsed', 'heapTotal', 'external', 'arrayBuffers']) assert.strictEqual(typeof main[k], 'number', `main.${k}`);
+    assert.ok(main.rss > main.heapUsed && main.heapUsed > 0);
+    assert.ok(semantic, 'run-tests.js runs the hash backend, so the worker is up and answers');
+    assert.ok(Number.isInteger(semantic.size) && Number.isInteger(semantic.capacity) && semantic.capacity >= semantic.size + 1, JSON.stringify({ size: semantic.size, capacity: semantic.capacity }));
+    assert.ok(semantic.usage.heapUsed > 0, 'worker heap');
+    assert.notStrictEqual(semantic.usage.heapUsed, main.heapUsed, 'worker heap is its own isolate, not the main one');
+    assert.strictEqual(semantic.usage.arrayBuffers >= semantic.capacity * 384 * 4, true, 'matrix counted in the worker\'s arrayBuffers');
   });
   await test('R26 — GET /api/health/db — unauthenticated → 401', async () => {
     const r = await rawReq('GET', '/api/health/db', null, 'application/json', { Cookie: '' });

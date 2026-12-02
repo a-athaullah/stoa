@@ -1881,6 +1881,8 @@ Codex 凭据仅在代理机器上读取，绝不发送至 Stoa 服务器。Claud
 
 **代理队列诊断** — `GET /api/health/db` 包含 `agent_queues` 数组，显示每个在线代理的队列状态：是否报告队列状态（`reported: true` 表示客户端 v0.4.392+）、活跃运行数、队列深度以及按房间划分的详情。`reported: false` 表示不发送队列事件的旧客户端——其数量为 `null`。
 
+**内存诊断** — `GET /api/health/db` 还包含 `memory`：`main` 是服务器进程的 `process.memoryUsage()`（字节；`rss` 覆盖整个进程，包括语义搜索 worker），`semantic` 是语义搜索 worker 自身的 `usage`（其堆和 ArrayBuffer），以及 `size`（持有的向量数）和 `capacity`（已分配的槽位数，每个 384 × 4 字节）。当语义搜索关闭、失败或 worker 在 1 秒内未响应时，`semantic` 为 `null`。
+
 **运行计时** — 每条消息在 `result_meta.timing` 中包含服务器生成的计时信息（仅适用于客户端 v0.4.392+ 的代理）：
 
 | 字段 | 说明 |

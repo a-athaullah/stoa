@@ -835,6 +835,14 @@ Archived room: play / concurrency → 423 for everyone; pause stays allowed (hal
 
 **Gotcha:** `machineIdentity()` (lib/harness-probe.js) reads the user via `osUser()`, which tolerates the `os.userInfo()` throw. Keep it that way: otherwise `agent_connect.machine` is null in a stale session and the agent is never `repairable`.
 
+### Server memory is mostly the semantic search worker (task #51)
+
+**Measured (2026-12-02, copy of the live DB, 62k vectors):** server without semantic search ~77 MB footprint; with it ~560 MB. The worker holds the e5 ONNX model (~300 MB native, of which ~140 MB is freed memory macOS libmalloc keeps cached — `MallocLargeCache=0` in the launchd plist releases it; ops decision, needs a restart), the tokenizer, and the vector matrix (`size × 384 × 4` bytes). Full report: `~/project/stoa-feature/memory-profiling.md`.
+
+**Decisions:** the Unigram tokenizer's CharTrie (505k node objects, ~135 MB heap) is replaced after load by `lib/compact-trie.js` (vocab Map + prefix Set, identical output; only when `extractor.tokenizer._tokenizer.model` has the expected shape, else the library trie stays and one line is logged). Vector slots are sized from the stored COUNT + 2048 at boot and grow 1.25× (min +1024) — doubling jumped 96 → 192 MB at 65,537 vectors. Watch it with `memory` in `GET /api/health/db`.
+
+**Gotcha:** a started `createSemanticIndex` worker keeps a MessagePort ref'd (the `unref()` on the Worker is not enough), so a unit test that brings one to `ready` keeps test.js from exiting. Test the ready path through the server (`/api/health/db`) or drive `lib/semantic-worker.js` directly and `terminate()` it.
+
 ## Documentation Sync
 
 ### 5-Language Requirement
