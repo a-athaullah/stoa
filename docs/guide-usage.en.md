@@ -1887,6 +1887,8 @@ The **Doctor** tab shows health information about your Stoa instance: database i
 
 **Memory diagnostics** — `GET /api/health/db` also includes `memory`: `main` is the server process's `process.memoryUsage()` (bytes; `rss` covers the whole process, semantic search worker included), and `semantic` is the semantic search worker's own `usage` (its heap and ArrayBuffers) with `size` (vectors held) and `capacity` (slots allocated, 384 × 4 bytes each). `semantic` is `null` when semantic search is off, failed, or the worker does not answer within 1 second.
 
+**macOS memory tuning** — On macOS the server re-execs itself once at startup using `process.execve` (same PID, so launchd/pm2 see no change) with `MallocLargeCache=0`. This prevents libmalloc from holding a ~140 MB cache of freed large allocations from the semantic search worker. The re-exec is skipped if `MallocLargeCache` is already set to any value, if `STOA_MALLOC_TUNING=off` is in the environment (opt-out), or if `process.execve` is not available (Node < 22.15 / 23.11 — one log line is emitted and the server starts normally). If execve throws, the server also starts normally with one log line. Linux and Windows are unaffected.
+
 **Run timing** — each message carries server-authored timing in `result_meta.timing` (only for agents on client v0.4.392+):
 
 | Field | Description |
