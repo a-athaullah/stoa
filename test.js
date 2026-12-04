@@ -3519,6 +3519,113 @@ async function runAsyncUnitTests() {
     assert.strictEqual(reads.at(-1), require('path').join('/home/u', '.pm2', 'pm2.pid'), 'default PM2_HOME = ~/.pm2');
   });
 
+  // macOS MallocLargeCache=0 self re-exec at server start (lib/malloc-tuning.js, task #52)
+  {
+    const { reexecDecision, maybeReexec } = require('./lib/malloc-tuning');
+    await uta('malloc tuning — reexecDecision: only darwin + main + unset env + no opt-out/marker/test/smoke + execve', async () => {
+      const base = { platform: 'darwin', env: { PATH: '/usr/bin' }, hasExecve: true, isMain: true };
+      const d = (o) => reexecDecision({ ...base, ...o, env: { ...base.env, ...(o.env || {}) } });
+      assert.deepStrictEqual(d({}), { reexec: true, reason: 'reexec' });
+      const cases = [
+        [{ platform: 'linux' }, 'not-darwin'],
+        [{ platform: 'win32' }, 'not-darwin'],
+        [{ isMain: false }, 'not-main'],
+        [{ env: { MallocLargeCache: '0' } }, 'already-set'],
+        [{ env: { MallocLargeCache: '1' } }, 'already-set'],
+        [{ env: { MallocLargeCache: '' } }, 'already-set'],
+        [{ env: { STOA_MALLOC_TUNING: 'off' } }, 'opt-out'],
+        [{ env: { STOA_REEXEC: '1' } }, 'already-reexeced'],
+        [{ env: { STOA_TEST: '1' } }, 'test'],
+        [{ env: { STOA_SMOKE_BOOT: '1' } }, 'smoke-boot'],
+        [{ hasExecve: false }, 'no-execve'],
+        [{ platform: 'linux', hasExecve: false }, 'not-darwin'],
+        [{ env: { STOA_MALLOC_TUNING: 'off' }, hasExecve: false }, 'opt-out'],
+      ];
+      for (const [o, reason] of cases) assert.deepStrictEqual(d(o), { reexec: false, reason }, JSON.stringify(o));
+      for (const v of ['on', '0', 'OFF']) assert.strictEqual(d({ env: { STOA_MALLOC_TUNING: v } }).reexec, true, `STOA_MALLOC_TUNING=${v} is not the opt-out`);
+      assert.strictEqual(d({ env: { STOA_REEXEC: '0', STOA_TEST: '0', STOA_SMOKE_BOOT: '0' } }).reexec, true, 'only "1" counts');
+    });
+
+    await uta('malloc tuning — maybeReexec passes execArgv + argv in order and the full env plus the two markers', async () => {
+      const calls = [], logs = [];
+      const env = { PATH: '/usr/bin:/bin', HOME: '/Users/x', PORT: '3001', STOA_X: 'keep me' };
+      const r = maybeReexec({ platform: 'darwin', env, execve: (...a) => calls.push(a), execPath: '/opt/node/bin/node',
+        execArgv: ['--inspect=9229', '-r', '/tmp/preload.js'], argv: ['/opt/node/bin/node', '/srv/stoa/server.js', '--flag', 'a b'],
+        isMain: true, log: (m) => logs.push(m) });
+      assert.deepStrictEqual(r, { reexec: true, reason: 'reexec' });
+      assert.strictEqual(calls.length, 1);
+      const [file, args, newEnv] = calls[0];
+      assert.strictEqual(file, '/opt/node/bin/node');
+      assert.deepStrictEqual(args, ['/opt/node/bin/node', '--inspect=9229', '-r', '/tmp/preload.js', '/srv/stoa/server.js', '--flag', 'a b']);
+      assert.deepStrictEqual(newEnv, { ...env, MallocLargeCache: '0', STOA_REEXEC: '1' });
+      assert.ok(!('MallocLargeCache' in env), 'caller env not mutated');
+      assert.deepStrictEqual(logs, []);
+    });
+
+    await uta('malloc tuning — maybeReexec: execve throws → logged once (message only, no env), start continues', async () => {
+      const logs = [];
+      const r = maybeReexec({ platform: 'darwin', env: { SECRET_TOKEN: 'hunter2' },
+        execve: () => { throw Object.assign(new Error('EACCES: permission denied, execve'), { code: 'EACCES' }); },
+        execPath: '/n', execArgv: [], argv: ['/n', 's.js'], isMain: true, log: (m) => logs.push(m) });
+      assert.deepStrictEqual(r, { reexec: false, reason: 'execve-failed' });
+      assert.strictEqual(logs.length, 1);
+      assert.match(logs[0], /EACCES: permission denied, execve/);
+      assert.ok(!logs[0].includes('hunter2'), 'env not dumped into the log');
+    });
+
+    await uta('malloc tuning — maybeReexec: darwin without execve logs one line; other platforms and skips stay silent', async () => {
+      const logs = [], log = (m) => logs.push(m);
+      assert.strictEqual(maybeReexec({ platform: 'darwin', env: {}, execve: undefined, isMain: true, log }).reason, 'no-execve');
+      assert.strictEqual(logs.length, 1);
+      assert.match(logs[0], /execve unavailable/);
+      const boom = () => { throw new Error('must not be called'); };
+      for (const o of [{ platform: 'linux' }, { platform: 'darwin', isMain: false }, { platform: 'darwin', env: { STOA_TEST: '1' } },
+        { platform: 'linux', execve: undefined }]) {
+        assert.strictEqual(maybeReexec({ env: {}, execve: boom, isMain: true, log, ...o }).reexec, false, JSON.stringify(o));
+      }
+      assert.strictEqual(logs.length, 1, 'no extra log lines');
+    });
+
+    if (process.platform === 'darwin' && typeof process.execve === 'function') {
+      await uta('malloc tuning — real execve on darwin: same PID, env set, argv/execArgv intact, runs exactly once', async () => {
+        const { spawnSync } = require('child_process');
+        const fs = require('fs'), os = require('os');
+        const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'stoa-malloc-'));
+        try {
+          const pre = path.join(dir, 'pre.js'), script = path.join(dir, 'main.js');
+          fs.writeFileSync(pre, 'globalThis.__preloaded = true;');
+          fs.writeFileSync(script, `const fs = require('fs');
+fs.appendFileSync(${JSON.stringify(path.join(dir, 'runs'))}, process.pid + ' ' + (process.env.MallocLargeCache ?? '-') + '\\n');
+require(${JSON.stringify(path.join(__dirname, 'lib', 'malloc-tuning.js'))}).maybeReexec({ isMain: require.main === module });
+console.log(JSON.stringify({ pid: process.pid, mlc: process.env.MallocLargeCache, mark: process.env.STOA_REEXEC,
+  keep: process.env.STOA_KEEP, argv: process.argv.slice(2), execArgv: process.execArgv, pre: globalThis.__preloaded === true }));
+`);
+          const env = { ...process.env, STOA_KEEP: 'yes' };
+          for (const k of ['STOA_TEST', 'STOA_SMOKE_BOOT', 'STOA_REEXEC', 'STOA_MALLOC_TUNING', 'MallocLargeCache']) delete env[k];
+          const res = spawnSync(process.execPath, ['-r', pre, script, 'one', 'two words'], { env, encoding: 'utf8', timeout: 15000 });
+          assert.strictEqual(res.status, 0, res.stderr);
+          const out = JSON.parse(res.stdout.trim());
+          const runs = fs.readFileSync(path.join(dir, 'runs'), 'utf8').trim().split('\n');
+          assert.strictEqual(runs.length, 2, 'original start + one re-exec, no loop');
+          const [pid1, mlc1] = runs[0].split(' '), [pid2, mlc2] = runs[1].split(' ');
+          assert.strictEqual(pid1, pid2, 'execve keeps the PID');
+          assert.strictEqual(String(out.pid), pid1);
+          assert.deepStrictEqual([mlc1, mlc2], ['-', '0']);
+          assert.deepStrictEqual({ mlc: out.mlc, mark: out.mark, keep: out.keep }, { mlc: '0', mark: '1', keep: 'yes' });
+          assert.deepStrictEqual(out.argv, ['one', 'two words']);
+          assert.deepStrictEqual(out.execArgv, ['-r', pre]);
+          assert.strictEqual(out.pre, true, 'preload ran again after re-exec');
+          // Opt-out: runs once, env stays unset.
+          fs.rmSync(path.join(dir, 'runs'));
+          const off = spawnSync(process.execPath, [script], { env: { ...env, STOA_MALLOC_TUNING: 'off' }, encoding: 'utf8', timeout: 15000 });
+          assert.strictEqual(off.status, 0, off.stderr);
+          assert.strictEqual(fs.readFileSync(path.join(dir, 'runs'), 'utf8').trim().split('\n').length, 1);
+          assert.strictEqual(JSON.parse(off.stdout.trim()).mlc, undefined);
+        } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+      });
+    }
+  }
+
   // Stale login session canary (lib/env-canary.js, task #47)
   {
     const { createEnvCanary, parseIntervalMs, MAX_REASON, CHILD_PROBE_SCRIPT } = require('./lib/env-canary');

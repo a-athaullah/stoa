@@ -1,3 +1,7 @@
+// macOS re-exec with MallocLargeCache=0 first: libmalloc reads it only at process start. Before the boot
+// guard so one start counts one boot and no fd/file is open yet. Same PID (launchd/pm2/systemd/supervisord
+// unaffected); the semantic worker is a worker_thread of this process, so it inherits the setting.
+require('./lib/malloc-tuning').maybeReexec({ isMain: require.main === module });
 // Boot guard before anything else: a broken update must be counted and rolled back even when a later
 // require or a migration crashes this boot (lib/boot-guard.js). A smoke boot is the updater's own trial run.
 const SMOKE_BOOT = process.env.STOA_SMOKE_BOOT === '1';
