@@ -1883,6 +1883,8 @@ Codex 인증 정보는 에이전트 머신에서만 읽히며 Stoa 서버로는 
 
 **메모리 진단** — `GET /api/health/db`에는 `memory`도 포함됩니다. `main`은 서버 프로세스의 `process.memoryUsage()`(바이트 단위, `rss`는 시맨틱 검색 워커를 포함한 프로세스 전체)이고, `semantic`은 시맨틱 검색 워커 자체의 `usage`(워커의 힙과 ArrayBuffer)와 `size`(보유한 벡터 수), `capacity`(할당된 슬롯 수, 각 384 × 4바이트)입니다. 시맨틱 검색이 꺼져 있거나 실패했거나 워커가 1초 안에 응답하지 않으면 `semantic`은 `null`입니다.
 
+**macOS 메모리 튜닝** — macOS에서는 서버가 시작 시 `process.execve`를 사용해 자신을 한 번 재실행합니다(PID가 동일하므로 launchd/pm2는 영향을 받지 않음). 이를 통해 `MallocLargeCache=0`을 설정하여 libmalloc이 시맨틱 검색 워커에서 해제된 대형 메모리 약 ~140 MB를 캐시로 유지하지 못하도록 합니다. `MallocLargeCache`가 이미 임의의 값으로 설정되어 있거나, 환경에 `STOA_MALLOC_TUNING=off`가 있거나(옵트아웃), `process.execve`를 사용할 수 없는 경우(Node < 22.15 / 23.11 — 로그 한 줄이 출력되고 서버는 정상적으로 시작)에는 재실행이 건너뜁니다. execve가 실패해도 로그 한 줄을 출력하고 서버는 정상 시작합니다. Linux와 Windows는 영향을 받지 않습니다.
+
 **실행 타이밍** — 각 메시지에는 서버가 작성한 타이밍 정보가 `result_meta.timing`에 포함됩니다 (클라이언트 v0.4.392+ 에이전트만 해당):
 
 | 필드 | 설명 |

@@ -1883,6 +1883,8 @@ Codex 凭据仅在代理机器上读取，绝不发送至 Stoa 服务器。Claud
 
 **内存诊断** — `GET /api/health/db` 还包含 `memory`：`main` 是服务器进程的 `process.memoryUsage()`（字节；`rss` 覆盖整个进程，包括语义搜索 worker），`semantic` 是语义搜索 worker 自身的 `usage`（其堆和 ArrayBuffer），以及 `size`（持有的向量数）和 `capacity`（已分配的槽位数，每个 384 × 4 字节）。当语义搜索关闭、失败或 worker 在 1 秒内未响应时，`semantic` 为 `null`。
 
+**macOS 内存调优** — 在 macOS 上，服务器启动时会通过 `process.execve` 将自身重新执行一次（PID 不变，launchd/pm2 不受影响），并设置 `MallocLargeCache=0`，防止 libmalloc 将语义搜索 worker 释放的约 ~140 MB 大块内存保留在缓存中。若 `MallocLargeCache` 已设置为任意值、环境中存在 `STOA_MALLOC_TUNING=off`（选择退出），或 `process.execve` 不可用（Node < 22.15 / 23.11 — 此时输出一行日志，服务器正常启动），则跳过重新执行。execve 抛出异常时同样输出一行日志并正常启动。Linux 和 Windows 不受影响。
+
 **运行计时** — 每条消息在 `result_meta.timing` 中包含服务器生成的计时信息（仅适用于客户端 v0.4.392+ 的代理）：
 
 | 字段 | 说明 |

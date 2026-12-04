@@ -1888,6 +1888,8 @@ Tab **Doctor** menampilkan informasi kesehatan instance Stoa kamu: integritas da
 
 **Diagnostik memori** — `GET /api/health/db` juga menyertakan `memory`: `main` adalah `process.memoryUsage()` proses server (byte; `rss` mencakup seluruh proses, termasuk worker semantic search), dan `semantic` adalah `usage` milik worker semantic search sendiri (heap dan ArrayBuffer-nya) beserta `size` (jumlah vektor yang dipegang) dan `capacity` (slot yang dialokasikan, masing-masing 384 × 4 byte). `semantic` bernilai `null` kalau semantic search mati, gagal, atau worker tidak menjawab dalam 1 detik.
 
+**Penyetelan memori macOS** — Di macOS, server me-restart dirinya sekali saat start lewat `process.execve` (PID tetap sama, launchd/pm2 tidak terpengaruh) dengan `MallocLargeCache=0`. Ini mencegah libmalloc mempertahankan cache ~140 MB dari alokasi besar yang sudah di-free oleh worker semantic search. Re-exec dilewati jika `MallocLargeCache` sudah diset (nilai apa pun), jika `STOA_MALLOC_TUNING=off` ada di environment (opt-out), atau jika `process.execve` tidak tersedia (Node < 22.15 / 23.11 — satu baris log ditulis dan server tetap start normal). Jika execve gagal, server juga start normal dengan satu baris log. Linux dan Windows tidak terpengaruh.
+
 **Timing run** — setiap pesan menyertakan timing yang dibuat server di `result_meta.timing` (hanya untuk agent dengan client v0.4.392+):
 
 | Field | Keterangan |

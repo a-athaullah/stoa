@@ -13,6 +13,12 @@ Single-user AI workspace untuk remote control panel banyak AI agent across multi
 - **SQLite database** - All persistent data
 - **Session management** - Claude API sessions per participant
 
+**Startup sequence (order matters):**
+1. `lib/malloc-tuning` — macOS only: re-exec with `MallocLargeCache=0` via `process.execve` (same PID). Must be first so the boot guard does not count the initial exec as a boot and no fd is open yet.
+2. `lib/boot-guard` — detects crash-loop, rolls back a broken update.
+3. Database open + migrations.
+4. HTTP/WS server listen.
+
 ### 2. Web UI (`index.html`)
 - Single-page application
 - Responsive (desktop/tablet/mobile)

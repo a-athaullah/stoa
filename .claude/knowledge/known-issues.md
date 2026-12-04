@@ -2,6 +2,21 @@
 
 ## Intentional Limitations
 
+### 0. macOS malloc-tuning re-exec (lib/malloc-tuning.js)
+**Decision:** On macOS, the server re-execs itself once at startup via `process.execve` with `MallocLargeCache=0`.
+
+**Why:** libmalloc reads `MallocLargeCache` only at process start, so it cannot be set from running code. Without this, the ONNX runtime inside the semantic search worker leaves ~140 MB of freed allocations in the malloc large cache ("Malloc Large (empty)" in vmmap) indefinitely.
+
+**Gotchas:**
+- `STOA_REEXEC=1` is set in the re-exec environment as an anti-loop guard. It is inherited by all child processes (test runners, tools called by the server). Code that spawns children should not interpret this variable.
+- `STOA_TEST=1` and `STOA_SMOKE_BOOT=1` both suppress re-exec. The smoke boot trial-run done by the updater must not be counted as a boot or leave any file descriptor open.
+- Re-exec fires **before** the boot guard (`lib/boot-guard.js`). This keeps one start = one boot count and ensures no fd or file is opened before the PID re-uses.
+- Not the main module (`require.main !== module`) skips re-exec — covers `node -e`, mocha, and require() from other modules.
+- If `process.execve` is absent (Node < 22.15 / 23.11), one log line is emitted and the server starts normally. If execve throws, same behavior — one log line, normal start.
+- Opt-out: set `STOA_MALLOC_TUNING=off` or pre-set `MallocLargeCache` to any value.
+
+---
+
 ### 1. Single-User Design
 **Decision:** Stoa is NOT a multi-user collaboration tool.
 
