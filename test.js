@@ -16772,6 +16772,51 @@ async function run() {
     assert.strictEqual(r.failedIndex, 0, 'null element at index 0 should fail');
   });
 
+  // In-memory harness for lib/slack-automation.js: real SQL against a minimal
+  // messages/automations schema, Slack API + message posting stubbed.
+  function _slackAutoHarness({ failRoom = null } = {}) {
+    const Database = require('better-sqlite3');
+    const db = new Database(':memory:');
+    db.exec(`CREATE TABLE messages (id INTEGER PRIMARY KEY AUTOINCREMENT, room_id INTEGER, thread_id INTEGER, content TEXT,
+               automation_id INTEGER, automation_name TEXT, automation_provider TEXT, slack_thread_ts TEXT);
+             CREATE TABLE automations (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT, enabled INTEGER DEFAULT 1, trigger_type TEXT DEFAULT 'slack',
+               trigger_event TEXT DEFAULT 'message', trigger_conditions TEXT, prompt_template TEXT, target_room_id INTEGER,
+               watch_reply INTEGER DEFAULT 0, run_count INTEGER DEFAULT 0, last_run_at TEXT);`);
+    const posts = [], broadcasts = [], errors = [];
+    const deps = {
+      db,
+      async handleHumanMessage(roomId, content, _a, _b, _c, _d, threadId, automation) {
+        if (roomId === failRoom) throw new Error('room gone');
+        const id = db.prepare('INSERT INTO messages (room_id, thread_id, content, automation_id, automation_name, automation_provider) VALUES (?,?,?,?,?,?)')
+          .run(roomId, threadId, content, automation?.id ?? null, automation?.name ?? null, automation?.provider ?? null).lastInsertRowid;
+        posts.push({ id: Number(id), room: roomId, threadId, content, automation });
+        return Number(id);
+      },
+      setBroadcastReason: (...args) => broadcasts.push(args),
+      resolveNames: async (_ev, ctx) => ({ slackUser: 'Name-' + ctx.userId, slackChannel: 'chan-' + ctx.channelId }),
+      log: (line, level) => { if (level === 'error') errors.push(line); },
+    };
+    const lib = require('./lib/slack-automation');
+    const autos = () => db.prepare("SELECT * FROM automations WHERE enabled=1 AND trigger_type='slack' AND trigger_event='message'").all();
+    return {
+      db, posts, broadcasts, errors,
+      addAuto({ room, watch = false, conds = [], template = 'P {{slack_message_text}}' }) {
+        const id = db.prepare('INSERT INTO automations (target_room_id, watch_reply, trigger_conditions, prompt_template) VALUES (?,?,?,?)')
+          .run(room, watch ? 1 : 0, JSON.stringify(conds), template).lastInsertRowid;
+        db.prepare('UPDATE automations SET name=? WHERE id=?').run('auto-' + id, id);
+        return Number(id);
+      },
+      watchRoot(room, threadTs, autoId) {
+        return Number(db.prepare("INSERT INTO messages (room_id, content, automation_id, automation_name, automation_provider, slack_thread_ts) VALUES (?, 'root', ?, ?, 'slack', ?)")
+          .run(room, autoId, 'auto-' + autoId, threadTs).lastInsertRowid);
+      },
+      runTop: (event, opts = {}) => lib.runSlackAutomations(deps, { automations: autos(), event, eventType: 'message', workspace: 'acme', ...opts }),
+      reply: (event) => lib.routeWatchedSlackReply(deps, {
+        watchers: lib.findWatchingThreads(db, event.thread_ts), automations: autos(), event, senderName: 'Name-' + event.user, workspace: 'acme',
+      }),
+    };
+  }
+
   await test('slack_event handler — message_changed normalization + denylist (code check)', async () => {
     const src = require('fs').readFileSync(require('path').join(__dirname, 'server.js'), 'utf8');
     const handler = src.substring(src.indexOf("connectionManager.on('slack_event'"), src.indexOf("// ─── WhatsApp automation listener"));
@@ -16780,15 +16825,134 @@ async function run() {
     assert.ok(handler.includes("'message_deleted'"), 'denylist must include message_deleted');
     assert.ok(!handler.includes("'bot_message'"), 'bot_message must NOT be in denylist');
     assert.ok(handler.includes('!isEdit'), 'watch_reply must skip edits');
-    assert.ok(handler.includes('edit_already_matched'), 'must have anti-double-trigger');
+    assert.ok(handler.includes('isSelfMessage'), "watched-thread path must ignore Stoa's own replies");
+    assert.ok(handler.includes('watch:${event.ts}:${event.channel}'), 'message + app_mention of one reply are handled once');
   });
 
-  await test('slack_event handler — watch_reply stores thread_ts over ts (code check)', async () => {
-    const src = require('fs').readFileSync(require('path').join(__dirname, 'server.js'), 'utf8');
-    const handler = src.substring(src.indexOf("connectionManager.on('slack_event'"), src.indexOf("// ─── WhatsApp automation listener"));
-    const updateLine = handler.match(/UPDATE messages SET slack_thread_ts = \? WHERE id = \?.*\.run\(([^,]+),/);
-    assert.ok(updateLine, 'must have UPDATE slack_thread_ts statement');
-    assert.ok(updateLine[1].includes('_slackThreadTs'), 'must store _slackThreadTs (thread_ts) as primary value, not just _slackTs');
+  console.log('\n[Slack automation — watched thread replies]');
+
+  await test('slack automation: edit fires only on false→true condition transition', async () => {
+    const h = _slackAutoHarness();
+    h.addAuto({ room: 70, conds: [{ field: 'message_text', op: 'contains', value: 'deploy' }] });
+    const ev = { ts: '1.1', channel: 'C1', user: 'U1', text: 'deploy now' };
+    assert.strictEqual((await h.runTop(ev, { isEdit: true, previousMessage: { text: 'deploy soon' } })).length, 0, 'already matched before the edit');
+    assert.strictEqual((await h.runTop(ev, { isEdit: true, previousMessage: { text: 'hello' } })).length, 1, 'edit made it match');
+  });
+
+  await test('slack automation: watch_reply on a thread message stores thread_ts (root), not the reply ts', async () => {
+    const h = _slackAutoHarness();
+    h.addAuto({ room: 70, watch: true });
+    await h.runTop({ ts: '5.2', thread_ts: '5.0', channel: 'C1', user: 'U1', text: 'x' });
+    assert.strictEqual(h.db.prepare('SELECT slack_thread_ts FROM messages WHERE id=?').get(h.posts[0].id).slack_thread_ts, '5.0');
+  });
+
+  await test('slack automation (a): reply matching another room\'s automation fires it and still reaches the watcher', async () => {
+    const h = _slackAutoHarness();
+    const watch = h.addAuto({ room: 4504, watch: true, conds: [{ field: 'message_text', op: 'contains', value: 'Security Report' }] });
+    const review = h.addAuto({ room: 68, watch: true, conds: [{ field: 'message_text', op: 'contains', value: 'merge_requests' }],
+      template: 'Review {{extracted_url}} thread={{slack_thread_ts}} link={{slack_message_link}} by={{slack_user}} in={{slack_channel}}' });
+    const rootId = h.watchRoot(4504, '100.0', watch);
+    const r = await h.reply({ ts: '100.5', thread_ts: '100.0', channel: 'C1', user: 'U9', text: 'minta review MR https://git.example/x/-/merge_requests/51 ya' });
+
+    assert.deepStrictEqual(r.routedRoomIds, [4504]);
+    assert.deepStrictEqual(r.firedAutomationIds, [review]);
+    const inWatcher = h.posts.filter(p => p.room === 4504);
+    assert.strictEqual(inWatcher.length, 1, 'reply routed to the watching thread');
+    assert.strictEqual(inWatcher[0].threadId, rootId);
+    assert.ok(inWatcher[0].content.startsWith('[New Reply on Thread]:\nName-U9 (U9) - minta review'));
+    assert.deepStrictEqual(h.broadcasts, [[inWatcher[0].id, 'automation_match', 4504]], 'watcher keeps the broadcast');
+
+    const inReview = h.posts.filter(p => p.room === 68);
+    assert.strictEqual(inReview.length, 1, 'other room automation fired once');
+    assert.strictEqual(inReview[0].threadId, null, 'starts a new thread in the other room');
+    assert.strictEqual(inReview[0].content, 'Review https://git.example/x/-/merge_requests/51 thread=100.0 link=https://acme.slack.com/archives/C1/p1005 by=Name-U9 in=chan-C1');
+    assert.deepStrictEqual(inReview[0].automation, { id: review, name: 'auto-' + review, provider: 'slack' });
+    const row = h.db.prepare('SELECT run_count, last_run_at FROM automations WHERE id=?').get(review);
+    assert.strictEqual(row.run_count, 1);
+    assert.ok(row.last_run_at);
+    assert.strictEqual(h.db.prepare('SELECT run_count FROM automations WHERE id=?').get(watch).run_count, 0, 'watcher automation not re-run');
+    assert.strictEqual(h.db.prepare('SELECT slack_thread_ts FROM messages WHERE id=?').get(inReview[0].id).slack_thread_ts, '100.0', 'other room now watches the Slack thread root');
+  });
+
+  await test('slack automation (b): reply matching the watching room\'s own automation is not posted twice', async () => {
+    const h = _slackAutoHarness();
+    const watch = h.addAuto({ room: 4504, watch: true, conds: [{ field: 'message_text', op: 'contains', value: 'Security' }] });
+    h.watchRoot(4504, '200.0', watch);
+    const r = await h.reply({ ts: '200.1', thread_ts: '200.0', channel: 'C1', user: 'U9', text: 'Security follow-up' });
+    assert.deepStrictEqual(r.firedAutomationIds, []);
+    assert.strictEqual(h.posts.length, 1, 'only the routed reply');
+    assert.strictEqual(h.broadcasts.length, 1, 'still broadcast as before');
+    assert.strictEqual(h.db.prepare('SELECT run_count FROM automations WHERE id=?').get(watch).run_count, 0);
+  });
+
+  await test('slack automation (c): reply matching nothing keeps the old behaviour', async () => {
+    const h = _slackAutoHarness();
+    const watch = h.addAuto({ room: 4504, watch: true, conds: [{ field: 'message_text', op: 'contains', value: 'Security' }] });
+    h.addAuto({ room: 68, conds: [{ field: 'message_text', op: 'contains', value: 'merge_requests' }] });
+    const rootId = h.watchRoot(4504, '300.0', watch);
+    const r = await h.reply({ ts: '300.1', thread_ts: '300.0', channel: 'C1', user: 'U9', text: 'thanks, noted' });
+    assert.deepStrictEqual(r.firedAutomationIds, []);
+    assert.strictEqual(h.posts.length, 1);
+    assert.strictEqual(h.posts[0].threadId, rootId);
+    assert.strictEqual(h.broadcasts.length, 0, 'no broadcast without a match');
+  });
+
+  await test('slack automation (d): later replies reach every watching room, without re-running the automation', async () => {
+    const h = _slackAutoHarness();
+    const watch = h.addAuto({ room: 4504, watch: true });
+    const review = h.addAuto({ room: 68, watch: true, conds: [{ field: 'message_text', op: 'contains', value: 'merge_requests' }] });
+    const rootId = h.watchRoot(4504, '400.0', watch);
+    await h.reply({ ts: '400.1', thread_ts: '400.0', channel: 'C1', user: 'U9', text: 'review merge_requests/51' });
+    const reviewRoot = h.posts.find(p => p.room === 68).id;
+
+    h.posts.length = 0;
+    const r = await h.reply({ ts: '400.2', thread_ts: '400.0', channel: 'C1', user: 'U8', text: 'updated merge_requests/51, please re-check' });
+    assert.deepStrictEqual(r.routedRoomIds.sort((x, y) => x - y), [68, 4504]);
+    assert.deepStrictEqual(r.firedAutomationIds, [], 'room 68 already watches: routed, not fired again');
+    assert.deepStrictEqual(h.posts.map(p => [p.room, p.threadId]).sort((x, y) => x[0] - y[0]), [[68, reviewRoot], [4504, rootId]]);
+    assert.ok(h.posts.every(p => p.content.startsWith('[New Reply on Thread]:')));
+    assert.strictEqual(h.db.prepare('SELECT run_count FROM automations WHERE id=?').get(review).run_count, 1);
+  });
+
+  await test('slack automation: one watcher per room (oldest thread wins), routing stays stable', async () => {
+    const h = _slackAutoHarness();
+    const a = h.addAuto({ room: 4504, watch: true });
+    const first = h.watchRoot(4504, '500.0', a);
+    h.watchRoot(4504, '500.0', a);
+    const { findWatchingThreads } = require('./lib/slack-automation');
+    const w = findWatchingThreads(h.db, '500.0');
+    assert.strictEqual(w.length, 1);
+    assert.strictEqual(w[0].id, first);
+    assert.deepStrictEqual(findWatchingThreads(h.db, ''), []);
+  });
+
+  await test('slack automation: a firing automation continues its own room\'s watched thread, never another room\'s', async () => {
+    const h = _slackAutoHarness();
+    const a = h.addAuto({ room: 4504, watch: true });
+    h.watchRoot(4504, '600.0', a);
+    const other = h.addAuto({ room: 68, watch: true });
+    // Edits go through the top-level path even inside a watched thread.
+    await h.runTop({ ts: '600.3', thread_ts: '600.0', channel: 'C1', user: 'U1', text: 'x' }, { isEdit: true, previousMessage: null });
+    const p68 = h.posts.find(p => p.room === 68);
+    assert.strictEqual(p68.threadId, null, 'must not reuse room 4504 thread id in room 68');
+    assert.ok(h.posts.find(p => p.room === 4504).threadId, 'room 4504 continues its own thread');
+    assert.ok(other);
+  });
+
+  await test('slack automation: prompt substitution treats $ patterns in Slack text literally', async () => {
+    const h = _slackAutoHarness();
+    h.addAuto({ room: 70, template: 'msg={{slack_message_text}}' });
+    await h.runTop({ ts: '7.1', channel: 'C1', user: 'U1', text: "cost $& and $' and $1" });
+    assert.strictEqual(h.posts[0].content, "msg=cost $& and $' and $1");
+  });
+
+  await test('slack automation: a failing watcher room still blocks a duplicate fire there', async () => {
+    const h = _slackAutoHarness({ failRoom: 4504 });
+    const watch = h.addAuto({ room: 4504, watch: true });
+    h.watchRoot(4504, '800.0', watch);
+    const r = await h.reply({ ts: '800.1', thread_ts: '800.0', channel: 'C1', user: 'U9', text: 'x' });
+    assert.deepStrictEqual(r.firedAutomationIds, []);
+    assert.ok(h.errors.some(e => e.includes('route error')));
   });
 
   await test('DELETE /api/automations/:id — deletes rule', async () => {
@@ -31465,12 +31629,16 @@ async function run() {
   });
 
   await test('slack fences: automation prompt substitutes normalized text, conditions keep raw text', async () => {
-    const src = require('fs').readFileSync(require('path').join(__dirname, 'server.js'), 'utf8');
-    assert.ok(/\.replace\(\/\\\{\\\{slack_message_text\\\}\\\}\/g, promptText\)/.test(src), 'slack_message_text must use promptText');
-    assert.ok(/\.replace\(\/\\\{\\\{slack_full_text\\\}\\\}\/g, promptFullText\)/.test(src), 'slack_full_text must use promptFullText');
-    assert.ok(src.includes('const promptText = normalizeSlackCodeFences(text);'));
-    assert.ok(src.includes('const promptFullText = normalizeSlackCodeFences(fullText);'));
-    assert.ok(src.includes('message_text: text, slack_full_text: fullText,'), 'condition matching must stay on raw text');
+    const h = _slackAutoHarness();
+    const raw = 'STATUS:```x``` done';
+    // Condition on the raw text: only matches while the fences are still inline.
+    h.addAuto({ room: 70, conds: [{ field: 'message_text', op: 'contains', value: '```x```' }], template: 'T={{slack_message_text}}|F={{slack_full_text}}' });
+    const fired = await h.runTop({ ts: '9.1', channel: 'C1', user: 'U1', text: raw });
+    assert.strictEqual(fired.length, 1, 'condition must see the raw (un-normalized) text');
+    const { normalizeSlackCodeFences } = require('./lib/slack-fences');
+    const norm = normalizeSlackCodeFences(raw);
+    assert.notStrictEqual(norm, raw, 'precondition: normalization changes this text');
+    assert.strictEqual(h.posts[0].content, `T=${norm}|F=${norm}`, 'prompt copy is fence-normalized');
   });
 
   console.log('\n[Thread Broadcast]');

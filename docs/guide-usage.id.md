@@ -1088,7 +1088,9 @@ Setelah minimal satu koneksi aktif, klik **+ new rule** untuk membuat aturan:
   [New Reply on Thread]: nama_pengirim (id_pengirim) - isi pesan
   ```
 
-  Jika ada automation lain yang terpicu di Slack thread yang sama, pesannya juga masuk ke thread Stoa yang sudah ada.
+  Jika ada automation lain yang terpicu di Slack thread yang sama, pesannya masuk ke thread Stoa yang sudah ada di room tersebut.
+
+  Balasan di thread yang dipantau juga dicocokkan dengan automation Slack *message* lainnya. Automation yang cocok dan menargetkan room **lain** dijalankan di sana seperti pada pesan baru (`{{slack_thread_ts}}` berisi root thread). Jika *Watch Replies* automation itu aktif, balasan berikutnya di thread Slack sampai ke kedua room. Automation yang menargetkan room yang sudah memantau thread itu tidak dijalankan lagi; balasan masuk ke sana sekali, sebagai balasan yang diteruskan.
 
   *Email:* Email masuk yang header `In-Reply-To` atau `References`-nya cocok dengan pesan sebelumnya di koneksi yang sama akan diarahkan ke thread Stoa yang sudah ada. Hanya balasan dari pengirim yang sama dengan email awal yang diterima; email dari pengirim berbeda akan membuat thread baru. Ini memastikan agent punya konteks percakapan lengkap untuk pertukaran email multi-giliran.
 
