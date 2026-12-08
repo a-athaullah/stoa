@@ -9613,34 +9613,8 @@ server.listen(PORT, () => {
 });
 
 
-function extractSlackFullText(event) {
-  const parts = [];
-  if (event.text) parts.push(event.text);
-  for (const att of (event.attachments || [])) {
-    if (att.pretext) parts.push(att.pretext);
-    if (att.text) parts.push(att.text);
-    if (att.fallback && !att.text) parts.push(att.fallback);
-    for (const block of (att.blocks || [])) {
-      if (block.text?.text) parts.push(block.text.text);
-      for (const el of (block.elements || [])) {
-        if (el.text?.text) parts.push(el.text.text);
-        for (const subEl of (el.elements || [])) {
-          if (subEl.text) parts.push(subEl.text);
-        }
-      }
-    }
-  }
-  for (const block of (event.blocks || [])) {
-    if (block.text?.text) parts.push(block.text.text);
-    for (const el of (block.elements || [])) {
-      if (el.text?.text) parts.push(el.text.text);
-    }
-  }
-  return parts.join('\n');
-}
-
 const { evaluateConditions, replyMatchesAnyAutomation } = require('./lib/evaluate-conditions');
-const { normalizeSlackCodeFences } = require('./lib/slack-fences');
+const { findWatchingThreads, runSlackAutomations, routeWatchedSlackReply } = require('./lib/slack-automation');
 
 // ─── Slack automation listener ────────────────────────────────────────────────
 
@@ -9685,14 +9659,30 @@ connectionManager.on('slack_event', async ({ eventType, event, webClient, connId
   }
 
   try {
+    const workspace = connectionManager.getSlackConnection(connId)?.workspaceDomain || getSetting('slack_workspace_name') || '';
+    // Display names for prompt variables, resolved once per event.
+    const resolveNames = async (ev, ctx) => {
+      let slackUser = ctx.userId;
+      let slackChannel = ctx.channelId;
+      try {
+        const userInfo = await webClient.users.info({ user: ctx.userId });
+        slackUser = userInfo.user?.display_name || userInfo.user?.real_name || ctx.userId;
+      } catch {}
+      try {
+        const chanInfo = await webClient.conversations.info({ channel: ctx.channelId });
+        slackChannel = chanInfo.channel?.name || ctx.channelId;
+      } catch {}
+      return { slackUser, slackChannel };
+    };
+    const automationDeps = { db, handleHumanMessage, setBroadcastReason, resolveNames };
+
     // ── Watch reply: route Slack thread replies to existing Stoa threads ──
     // Edits of existing replies should not re-route as new replies
     if (!isReaction && !isEdit && event.thread_ts && event.thread_ts !== event.ts) {
-      const watchedMsg = db.prepare(
-        'SELECT m.id, m.room_id, m.thread_id, m.automation_id, m.automation_name, m.automation_provider FROM messages m WHERE m.slack_thread_ts = ?'
-      ).get(event.thread_ts);
-      if (watchedMsg) {
-        // Slack sends both message + app_mention for bot-mentioning replies (same ts)
+      const watchers = findWatchingThreads(db, event.thread_ts);
+      if (watchers.length > 0) {
+        // Slack sends both message + app_mention for bot-mentioning replies (same ts):
+        // whichever arrives first routes the reply and runs the message automations.
         const watchDedupKey = `watch:${event.ts}:${event.channel}`;
         if (_slackProcessed.has(watchDedupKey)) return;
         _slackProcessed.set(watchDedupKey, now + 120_000);
@@ -9706,23 +9696,10 @@ connectionManager.on('slack_event', async ({ eventType, event, webClient, connId
             const info = await webClient.users.info({ user: event.user });
             senderName = info.user?.display_name || info.user?.real_name || event.user;
           } catch {}
-          const replyText = `[New Reply on Thread]:\n${senderName} (${event.user}) - ${normalizeSlackCodeFences(event.text || '')}`;
-          const stoaThreadId = watchedMsg.thread_id || watchedMsg.id;
-          const insertedId = await handleHumanMessage(watchedMsg.room_id, replyText, null, null, null, null, stoaThreadId, watchReplyAutomation(watchedMsg));
-          const ts2 = new Date().toISOString().replace('T', ' ').replace('Z', ' UTC');
-          console.log(`[${ts2}] [watch_reply] routed slack thread reply to stoa thread ${stoaThreadId} in room ${watchedMsg.room_id}`);
-
-          // Thread broadcast: check if reply matches any slack automation conditions
-          if (insertedId) {
-            const slackAutos = db.prepare(
-              "SELECT trigger_conditions FROM automations WHERE enabled=1 AND trigger_type='slack' AND trigger_event='message' AND (connection_id IS NULL OR connection_id=?)"
-            ).all(connId || null);
-            const replyFieldValues = { message_text: event.text || '', slack_full_text: extractSlackFullText(event), slack_bot_id: event.bot_id || '', slack_user: event.user || '', slack_channel: event.channel || '', reaction: '' };
-            if (replyMatchesAnyAutomation(slackAutos, replyFieldValues)) {
-              setBroadcastReason(insertedId, 'automation_match', watchedMsg.room_id);
-              console.log(`[${ts2}] [watch_reply] broadcast: automation_match for msg ${insertedId} in room ${watchedMsg.room_id}`);
-            }
-          }
+          const messageAutos = db.prepare(
+            "SELECT * FROM automations WHERE enabled=1 AND trigger_type='slack' AND trigger_event='message' AND (connection_id IS NULL OR connection_id=?)"
+          ).all(connId || null);
+          await routeWatchedSlackReply(automationDeps, { watchers, automations: messageAutos, event, senderName, workspace });
         }
         return;
       }
@@ -9731,117 +9708,7 @@ connectionManager.on('slack_event', async ({ eventType, event, webClient, connId
     const automations = db.prepare(
       "SELECT * FROM automations WHERE enabled=1 AND trigger_type='slack' AND trigger_event=? AND (connection_id IS NULL OR connection_id=?)"
     ).all(eventType, connId || null);
-
-    // Resolve event-level variables once (avoids N+1 Slack API calls per matched automation)
-    const text = isReaction ? (event.reaction || '') : (event.text || '');
-    const userId = event.user || '';
-    const channelId = isReaction ? (event.item?.channel || '') : (event.channel || '');
-    const workspace = connectionManager.getSlackConnection(connId)?.workspaceDomain || getSetting('slack_workspace_name') || '';
-    const tsForLink = isReaction ? (event.item?.ts || '') : (event.ts || '');
-    const messageLink = tsForLink
-      ? `https://${workspace}.slack.com/archives/${channelId}/p${tsForLink.replace('.', '')}`
-      : '';
-    const extractedUrl = (text.match(/https?:\/\/[^\s]+/) || [])[0] || '';
-    const botId = event.bot_id || '';
-    const fullText = isReaction ? '' : extractSlackFullText(event);
-    const fieldValues = { message_text: text, slack_full_text: fullText, slack_bot_id: botId, slack_user: userId, slack_channel: channelId, reaction: text };
-    // Conditions match the raw Slack text; only the prompt copy is fence-normalized.
-    const promptText = normalizeSlackCodeFences(text);
-    const promptFullText = normalizeSlackCodeFences(fullText);
-
-    let slackUser = userId;
-    let slackChannel = channelId;
-    if (automations.length > 0) {
-      try {
-        const userInfo = await webClient.users.info({ user: userId });
-        slackUser = userInfo.user?.display_name || userInfo.user?.real_name || userId;
-      } catch {}
-      try {
-        const chanInfo = await webClient.conversations.info({ channel: channelId });
-        slackChannel = chanInfo.channel?.name || channelId;
-      } catch {}
-    }
-
-    for (const auto of automations) {
-      let conditions;
-      try { conditions = JSON.parse(auto.trigger_conditions || '[]'); } catch {
-        console.error(`[automation] id=${auto.id} has invalid trigger_conditions JSON, skipping`);
-        continue;
-      }
-      if (!Array.isArray(conditions)) {
-        console.error(`[automation] id=${auto.id} trigger_conditions is not an array, skipping`);
-        continue;
-      }
-
-      const { matched: allMatch, failedIndex } = evaluateConditions(conditions, fieldValues);
-
-      if (!allMatch) {
-        const ts = new Date().toISOString().replace('T', ' ').replace('Z', ' UTC');
-        console.log(`[${ts}] [automation:${auto.name}] skipped - reason=condition_failed[${failedIndex}] slack_ts=${event.ts || '-'}${isEdit ? ' is_edit=true' : ''}`);
-        continue;
-      }
-
-      // Anti-double-trigger: only fire from edit when conditions transition false→true
-      if (isEdit && previousMessage) {
-        const prevText = previousMessage.text || '';
-        const prevFullText = extractSlackFullText(previousMessage);
-        const prevBotId = previousMessage.bot_id || '';
-        const prevUser = previousMessage.user || '';
-        const prevFieldValues = { message_text: prevText, slack_full_text: prevFullText, slack_bot_id: prevBotId, slack_user: prevUser, slack_channel: channelId, reaction: prevText };
-        const { matched: prevMatched } = evaluateConditions(conditions, prevFieldValues);
-        if (prevMatched) {
-          const ts = new Date().toISOString().replace('T', ' ').replace('Z', ' UTC');
-          console.log(`[${ts}] [automation:${auto.name}] skipped - reason=edit_already_matched slack_ts=${event.ts || '-'}`);
-          continue;
-        }
-      }
-
-      {
-        const ts = new Date().toISOString().replace('T', ' ').replace('Z', ' UTC');
-        console.log(`[${ts}] [automation:${auto.name}] condition_matched - event=${eventType} channel=${channelId} slack_ts=${event.ts || event.event_ts || '-'}${isEdit ? ' (from edit)' : ''}`);
-      }
-
-      const prompt = auto.prompt_template
-        .replace(/\{\{slack_message_text\}\}/g, promptText)
-        .replace(/\{\{slack_message_link\}\}/g, messageLink)
-        .replace(/\{\{slack_thread_ts\}\}/g, event.thread_ts || event.ts || '')
-        .replace(/\{\{slack_user\}\}/g, slackUser)
-        .replace(/\{\{slack_channel\}\}/g, slackChannel)
-        .replace(/\{\{extracted_url\}\}/g, extractedUrl)
-        .replace(/\{\{slack_full_text\}\}/g, promptFullText)
-        .replace(/\{\{slack_bot_id\}\}/g, botId);
-
-      const _roomId = auto.target_room_id;
-      const _prompt = prompt;
-      const _autoName = auto.name;
-      const _autoId = auto.id;
-      const ts = new Date().toISOString().replace('T', ' ').replace('Z', ' UTC');
-      console.log(`[${ts}] [automation:${_autoName}] triggered - room=${_roomId}`);
-      const _watchReply = auto.watch_reply;
-      const _slackTs = event.ts || '';
-      const _slackThreadTs = event.thread_ts || null;
-      (async () => {
-        try {
-          // If event has thread_ts matching an existing watched message, route to that thread
-          let _threadId = null;
-          if (_slackThreadTs) {
-            const existingRoot = db.prepare(
-              'SELECT id, thread_id FROM messages WHERE slack_thread_ts = ?'
-            ).get(_slackThreadTs);
-            if (existingRoot) {
-              _threadId = existingRoot.thread_id || existingRoot.id;
-            }
-          }
-          const msgId = await handleHumanMessage(_roomId, _prompt, null, null, null, null, _threadId, { id: _autoId, name: _autoName, provider: 'slack' });
-          db.prepare("UPDATE automations SET run_count=run_count+1, last_run_at=datetime('now') WHERE id=?").run(_autoId);
-          if (_watchReply && msgId && !_threadId && (_slackThreadTs || _slackTs)) {
-            db.prepare('UPDATE messages SET slack_thread_ts = ? WHERE id = ?').run(_slackThreadTs || _slackTs, msgId);
-          }
-        } catch (e) {
-          console.error(`[automation] room ${_roomId} trigger error:`, e.message);
-        }
-      })();
-    }
+    await runSlackAutomations(automationDeps, { automations, event, eventType, isEdit, previousMessage, workspace });
   } catch (e) {
     console.error('[automation] slack_event handler error:', e.message);
   }
