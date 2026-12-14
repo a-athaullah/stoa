@@ -140,6 +140,7 @@ async function autoDoConnDelete(id) {
   try {
     await fjson(`/api/automations/connections/${id}`, { method: 'DELETE' });
     autoState.connections = autoState.connections.filter(c => c.id !== id);
+    autoAccessForget(id);
     autoState.connConfirmId = null;
     autoState.connConfirmAction = null;
     autoRender();

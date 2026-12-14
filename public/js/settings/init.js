@@ -58,6 +58,7 @@ function initGlobalWs() {
       }
       if (msg.type === 'wa_qr' && typeof autoHandleWaQr === 'function') autoHandleWaQr(msg);
       if (msg.type === 'conn_status' && typeof autoHandleConnStatus === 'function') autoHandleConnStatus(msg);
+      if (msg.type === 'connection_grants_changed' && typeof autoAccessHandleGrantsChanged === 'function') autoAccessHandleGrantsChanged(msg);
       if (msg.type === 'mcp_status' && typeof mcpHandleStatus === 'function') mcpHandleStatus(msg);
       if (msg.type === 'video_job_update' && typeof sVideoJobUpdate === 'function') sVideoJobUpdate(msg);
       if (msg.type === 'skills_changed' && typeof skillsHandleChanged === 'function') skillsHandleChanged();
