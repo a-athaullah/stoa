@@ -857,6 +857,49 @@ select.s-name-input {
 }
 .auto-small-btn:hover { background: var(--h-surface-hi); }
 
+/* Agent access per connector (automation/access.js) */
+.auto-access { border-top: 1px solid var(--h-hair-soft); }
+.auto-access-toggle {
+  display: flex; align-items: center; gap: 7px; width: 100%; min-height: 36px;
+  padding: 8px 16px; background: transparent; border: none; cursor: pointer; text-align: left;
+  font-family: var(--h-sans); font-size: 12.5px; color: var(--h-ink-mute);
+}
+.auto-access-toggle:hover { background: var(--h-surface-hi); }
+.auto-access-toggle:focus-visible { outline: 2px solid var(--h-ink-mute); outline-offset: -2px; }
+.auto-access-chev { flex-shrink: 0; transition: transform .15s; }
+.auto-access-toggle[aria-expanded="true"] .auto-access-chev { transform: rotate(90deg); }
+.auto-access-count { margin-left: auto; font-size: 12px; color: var(--h-ink-faint); }
+.auto-access-panel { padding: 2px 16px 14px 35px; }
+.auto-access-note {
+  margin: 0 0 10px; max-width: 62ch; font-family: var(--h-sans); font-size: 12px;
+  line-height: 1.5; color: var(--h-ink-faint);
+}
+.auto-access-error {
+  margin: 0 0 10px; font-family: var(--h-sans); font-size: 12.5px; color: var(--h-red);
+}
+.auto-access-status { margin: 6px 0 0; font-family: var(--h-sans); font-size: 12px; color: var(--h-ink-faint); }
+.auto-access-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; }
+.auto-access-row { display: flex; align-items: center; gap: 9px; min-height: 32px; min-width: 0; }
+.auto-access-row.is-sub { padding-left: 24px; }
+.auto-access-check { margin: 0; flex-shrink: 0; width: 15px; height: 15px; accent-color: var(--h-ink-mute); cursor: pointer; }
+.auto-access-check:disabled { cursor: progress; }
+.auto-access-name {
+  flex: 1; min-width: 0; padding: 6px 0; overflow-wrap: anywhere; cursor: pointer;
+  font-family: var(--h-serif); font-size: 14px; color: var(--h-ink);
+}
+.auto-access-row.is-sub .auto-access-name { font-size: 13.5px; color: var(--h-ink-mute); }
+.auto-access-row[aria-busy="true"] .auto-access-name { opacity: .6; cursor: progress; }
+.auto-access-meta { flex-shrink: 0; font-family: var(--h-sans); font-size: 11.5px; color: var(--h-ink-faint); }
+.auto-access-sr {
+  position: absolute; width: 1px; height: 1px; margin: -1px; padding: 0; border: 0;
+  overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap;
+}
+@media (max-width: 680px) {
+  .auto-access-panel { padding-left: 16px; }
+  .auto-access-row { min-height: 40px; }
+  .auto-access-row.is-sub { padding-left: 20px; }
+}
+
 /* Cancel/Save button pair in forms */
 .auto-cancel-btn {
   background: transparent; color: var(--h-ink-mute); border: 1px solid var(--h-hair-soft);

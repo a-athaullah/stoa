@@ -1146,7 +1146,9 @@ An agent can read connector history (`connector_read` and the REST endpoint) onl
 - **Owner grant** — the owner explicitly gives the agent access to that connector. Works from any room.
 - **Automation rule** — the connector has an automation rule that targets one of the agent's rooms.
 
-**Sub-agents** require their own grant — a grant to the parent agent does not carry over. Only the owner (a human session) can grant or revoke access. `readable: true` in `connector_list` means the calling agent has access to that connector.
+**To grant access via the UI:** in the Automation tab, expand a connector card and open the **Agent access** section. Check the box next to an agent or sub-agent to grant access; uncheck to revoke. Changes save immediately.
+
+**Sub-agents** require their own grant — a grant to the parent agent does not carry over. Sub-agents appear indented under their parent in the Agent access panel; each needs its own checkbox. Only the owner (a human session) can grant or revoke access. `readable: true` in `connector_list` means the calling agent has access to that connector.
 
 ### Message History REST API
 

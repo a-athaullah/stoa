@@ -781,6 +781,7 @@ Or:
   - POST `{actor_id, sub_agent_id?}` → 200 `{ok, grants}`; idempotent (`INSERT OR IGNORE`, unique `(connection_id, actor_id, IFNULL(sub_agent_id,0))`, first `granted_at` kept). 400: `actor_id` not a positive integer / not an `ai` actor (human, unknown), `sub_agent_id` not a positive integer / not a sub-agent of that actor.
   - DELETE: same body (or `?actor_id=&sub_agent_id=`), idempotent.
   - A change broadcasts `connection_grants_changed {connection_id, grants}` via `broadcastGlobal` (owner browsers only); a no-op does not.
+  - UI: Settings → automation → connector card → "Agent access" (`public/js/automation/access.js`, see frontend-structure.md).
 - `connections()` (agent REST list + MCP `stoa__connection_list`) lists every connector with `readable` for the caller (listing stays complete so `automation_create` can pick any connector).
 - Cleanup is explicit (does not rely on `PRAGMA foreign_keys`): connector DELETE (in a transaction with `email_message_ids`), actor DELETE (`dropActor`, inside the delete transaction; covers its sub-agents' rows too), sub-agent delete (`subAgents` `onDeleted` → `dropSubAgent`).
 

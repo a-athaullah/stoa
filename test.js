@@ -32200,6 +32200,68 @@ async function run() {
     assert.deepStrictEqual(same, { positions: [], dequeued: [], started: [] }, 'an unchanged report broadcasts nothing');
   });
 
+  await test('connector agent access UI: rows, rollback on failure, pending rows ignore stale snapshots (task #55)', async () => {
+    const vm = require('vm');
+    const fs = require('fs');
+    const calls = [];
+    let reply = null;
+    const ctx = {
+      allActors: [
+        { id: 2, name: 'Orion', type: 'ai' }, { id: 1, name: 'Aan', type: 'human' }, { id: 3, name: 'atlas', type: 'ai' },
+      ],
+      autoState: { connections: [] },
+      showLogin: () => {},
+      document: { querySelector: () => null, activeElement: null },
+      fetch: async (url, opts = {}) => { calls.push({ url, method: opts.method || 'GET', body: opts.body ? JSON.parse(opts.body) : null }); return reply(url, opts); },
+      Promise, Map, Set, JSON, Number, String, Array, Error,
+    };
+    vm.createContext(ctx);
+    vm.runInContext(fs.readFileSync(path.join(__dirname, 'public/js/automation/access.js'), 'utf8'), ctx);
+    const run = expr => JSON.parse(vm.runInContext(`JSON.stringify(${expr})`, ctx));
+
+    vm.runInContext(`autoAccess.subs.set(3, [{ id: 11, label: 'writer', enabled: 1 }, { id: 10, label: 'Backend', enabled: 0 }]);
+      autoAccess.grants.set(5, [{ actor_id: 3, actor_name: 'atlas', sub_agent_id: null }, { actor_id: 9, actor_name: 'Zed', sub_agent_id: 40, sub_agent_label: 'Late' }]);`, ctx);
+    assert.deepStrictEqual(run('autoAccessRows(5).map(r => [r.actorId, r.subId, r.name, r.parent, r.enabled])'), [
+      [3, 0, 'atlas', null, true], [3, 10, 'Backend', 'atlas', false], [3, 11, 'writer', 'atlas', true],
+      [2, 0, 'Orion', null, true],
+      [9, 0, 'Zed', null, true], [9, 40, 'Late', 'Zed', true],
+    ], 'agents by name (humans out), sub-agents under their agent, grant-only agent/sub-agent still listed');
+    assert.strictEqual(run('autoAccessGranted(5, 3, 0)'), true);
+    assert.strictEqual(run('autoAccessGranted(5, 3, 11)'), false, "the parent's grant does not check its sub-agent");
+    assert.strictEqual(run('autoAccessCountText(5)'), '2 granted');
+
+    // Failed POST: nothing changes in the grants (the row rolls back to unchecked) and the server error is shown.
+    reply = async () => ({ ok: false, status: 400, statusText: 'Bad Request', json: async () => ({ error: 'sub_agent_id does not belong to this agent' }) });
+    const input = { checked: true, dataset: { actorId: '3', subId: '11' }, labels: [{ firstChild: { textContent: 'writer' } }], closest: () => null };
+    ctx.input = input;
+    await vm.runInContext('autoAccessToggle(5, input)', ctx);
+    assert.deepStrictEqual(calls.at(-1), { url: '/api/automations/connections/5/grants', method: 'POST', body: { actor_id: 3, sub_agent_id: 11 } });
+    assert.strictEqual(run('autoAccessGranted(5, 3, 11)'), false);
+    assert.strictEqual(run('autoAccess.pending.size'), 0);
+    assert.strictEqual(run('autoAccess.errors.get(5)'), 'Could not grant access for writer: sub_agent_id does not belong to this agent');
+
+    // While a request runs, a WS snapshot for that connector is ignored; the response then wins.
+    let release;
+    reply = () => new Promise(r => { release = () => r({ ok: true, status: 200, json: async () => ({ ok: true, grants: [{ actor_id: 3, sub_agent_id: null }, { actor_id: 3, sub_agent_id: 11 }] }) }); });
+    const pending = vm.runInContext('autoAccessToggle(5, input)', ctx);
+    assert.strictEqual(run('autoAccess.pending.get("5:3:11")'), true);
+    assert.strictEqual(run('autoAccess.errors.has(5)'), false, 'a new toggle clears the old error');
+    vm.runInContext('autoAccessHandleGrantsChanged({ connection_id: 5, grants: [] })', ctx);
+    assert.strictEqual(run('autoAccessCountText(5)'), '2 granted', 'stale snapshot ignored while pending');
+    release(); await pending;
+    assert.deepStrictEqual(run('autoAccess.grants.get(5).map(g => g.sub_agent_id)'), [null, 11]);
+
+    // DELETE sends only actor_id for the agent row; a later WS snapshot applies once nothing is pending.
+    reply = async () => ({ ok: true, status: 200, json: async () => ({ ok: true, grants: [{ actor_id: 3, sub_agent_id: 11 }] }) });
+    ctx.input = { checked: false, dataset: { actorId: '3', subId: '0' }, labels: [], closest: () => null };
+    await vm.runInContext('autoAccessToggle(5, input)', ctx);
+    assert.deepStrictEqual(calls.at(-1), { url: '/api/automations/connections/5/grants', method: 'DELETE', body: { actor_id: 3 } });
+    vm.runInContext('autoAccessHandleGrantsChanged({ connection_id: 5, grants: [] })', ctx);
+    assert.strictEqual(run('autoAccessCountText(5)'), 'none');
+    vm.runInContext('autoAccessHandleGrantsChanged({ connection_id: "x", grants: [{}] })', ctx);
+    assert.strictEqual(run('autoAccessCountText(5)'), 'none', 'malformed event ignored');
+  });
+
   await test('run-queue: summarizeRunTiming derives wait/first-token/run from observed timestamps', async () => {
     const { summarizeRunTiming } = require('./lib/run-queue');
     assert.strictEqual(summarizeRunTiming(undefined, 5), null);

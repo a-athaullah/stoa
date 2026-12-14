@@ -141,6 +141,14 @@ function autoRenderConnectionCard(conn) {
           <span style="font-family:var(--h-sans);font-size:12.5px;color:var(--h-amber)">Waiting for QR scan — open WhatsApp → Linked Devices → Link a Device</span>
         </div>
       ` : ''}
+      <div class="auto-access">
+        <button type="button" class="auto-access-toggle" aria-expanded="${autoAccess.open.has(conn.id) ? 'true' : 'false'}" aria-controls="auto-access-panel-${conn.id}">
+          <svg class="auto-access-chev" width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 4l4 4-4 4"/></svg>
+          <span>Agent access</span>
+          <span class="auto-access-count"></span>
+        </button>
+        <div class="auto-access-panel" id="auto-access-panel-${conn.id}" ${autoAccess.open.has(conn.id) ? '' : 'hidden'}></div>
+      </div>
     </div>
   `;
 }

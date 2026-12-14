@@ -121,6 +121,7 @@ async function sLoadAutomationTab() {
       autoState.automations = autosRes;
       autoState.rooms = roomsRes;
       autoState.loaded = true;
+      autoAccessReload();
     } catch {
       showToast('Failed to load automation settings', { error: true });
     }
@@ -174,5 +175,6 @@ function autoRender() {
   }
 
   autoBindEvents(el);
+  autoAccessMountAll(el);
 }
 
