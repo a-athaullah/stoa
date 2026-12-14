@@ -1147,7 +1147,9 @@ Agent hanya dapat membaca riwayat konektor (`connector_read` dan endpoint REST) 
 - **Grant dari pemilik** — pemilik secara eksplisit memberikan akses ke agent untuk konektor tersebut. Berlaku dari room mana pun.
 - **Aturan otomasi** — konektor memiliki aturan otomasi yang menargetkan salah satu room agent.
 
-**Sub-agent** memerlukan grant sendiri — grant ke agent induk tidak berlaku untuk sub-agent. Hanya pemilik (sesi manusia) yang dapat memberi atau mencabut akses. `readable: true` di `connector_list` berarti agent yang memanggil memiliki akses ke konektor tersebut.
+**Cara memberi akses lewat UI:** di tab Automation, buka kartu konektor lalu expand bagian **Agent access**. Centang checkbox di samping agent atau sub-agent untuk memberi akses; hapus centang untuk mencabutnya. Perubahan langsung tersimpan.
+
+**Sub-agent** memerlukan grant sendiri — grant ke agent induk tidak berlaku untuk sub-agent. Sub-agent ditampilkan menjorok ke bawah parent-nya di panel Agent access; masing-masing perlu dicentang sendiri. Hanya pemilik (sesi manusia) yang dapat memberi atau mencabut akses. `readable: true` di `connector_list` berarti agent yang memanggil memiliki akses ke konektor tersebut.
 
 ### API Riwayat Pesan (REST)
 
