@@ -510,6 +510,7 @@ async function init() {
       toggleRoomSearch();
     }
     if (e.key === 'Escape') {
+      if (isImeComposing(e)) return;
       if (wsExpanded) { wsToggleExpand(); return; }
       if (wsEditMode && !wsEditDirty) { wsExitEditMode(true); return; }
       const scrim = document.querySelector('.ws-scrim');

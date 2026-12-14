@@ -22203,7 +22203,7 @@ async function run() {
     assert.strictEqual(atlas8()[0], 'Atlas Six', 'an older /api/actors response landing last does not undo a newer one');
   });
 
-  await test('composer IME — Enter/Arrow/Tab/Escape while composing (isComposing or keyCode 229) never send, pick a mention/skill, or close; plain Enter still sends', () => {
+  await test('composer IME — Enter/Arrow/Tab/Escape while composing (isComposing or keyCode 229) never send, pick a mention/skill, close, or stop generation; plain keys still work', () => {
     const vm = require('vm');
     const fs = require('fs');
     const handlerSrc = (file, anchor) => {
@@ -22290,6 +22290,27 @@ async function run() {
     threadMentionOpen = false;
     assert.deepStrictEqual(press(threadKeydown, { key: 'Escape', isComposing: true }), idle, 'thread: Escape cancelling a composition does not close the thread');
     assert.deepStrictEqual(press(threadKeydown, { key: 'Escape', keyCode: 27 }), { calls: ['close'], prevented: false }, 'thread: plain Escape still closes the thread');
+
+    Object.assign(ctx, {
+      wsEditMode: false, wsEditDirty: false, wsExpanded: false, currentRoomId: 5,
+      processingMessages: new Set(),
+      stopGeneration: () => calls.push('stop'),
+      closeRoomSearch: () => calls.push('close-search'),
+      toggleRoomSearch: () => calls.push('search'),
+    });
+    ctx.document.querySelector = () => null;
+    const baseGetById = ctx.document.getElementById;
+    ctx.document.getElementById = id => id === 'room-search-bar' ? { classList: { contains: () => false } } : baseGetById(id);
+    const globalKeydown = vm.runInContext(handlerSrc('public/js/init/main.js', "document.addEventListener('keydown', e => {"), ctx);
+    for (const processing of [false, true]) {
+      ctx.processingMessages = new Set(processing ? [42] : []);
+      const what = processing ? 'stops nothing while an agent is processing' : 'leaves the skill popup open';
+      assert.deepStrictEqual(press(globalKeydown, { key: 'Escape', isComposing: true }), idle, `global: Escape cancelling a composition (isComposing) ${what}`);
+      assert.deepStrictEqual(press(globalKeydown, { key: 'Escape', keyCode: 229 }), idle, `global: Escape with keyCode 229 ${what}`);
+    }
+    assert.deepStrictEqual(press(globalKeydown, { key: 'Escape', keyCode: 27 }), { calls: ['stop'], prevented: false }, 'global: plain Escape still stops generation while processing');
+    ctx.processingMessages = new Set();
+    assert.deepStrictEqual(press(globalKeydown, { key: 'Escape', keyCode: 27 }), { calls: ['hide-skill'], prevented: false }, 'global: plain Escape still hides the skill popup when idle');
   });
 
   await test('image lightbox — Esc closes it before any other Esc handler (no stop-generation), the capture listener lives only while open', () => {
