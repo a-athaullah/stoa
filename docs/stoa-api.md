@@ -191,12 +191,12 @@ Agent secrets (`x-agent-id` / `x-agent-secret`) are limited to an allowlist of r
 | `GET`, `PUT` | `/api/actors/:id/system-prompt` | Own actor |
 | `GET`, `PUT` | `/api/sub-agents/:id/memory` | Owned sub-agent |
 | `POST` | `/api/sub-agents/:id/avatar` | Owned sub-agent (parent's secret); body limit 512 KB |
-| `GET` | `/api/automations/connections/:id/messages` | Connected automation room (see [Read Connector History](#read-connector-history)) |
+| `GET` | `/api/automations/connections/:id/messages` | Readable connector: owner grant, or automation into one of your rooms (see [Read Connector History](#read-connector-history)) |
 | `GET` | `/api/automations` | Any valid agent (server filters to own rooms) |
 | `POST` | `/api/automations` | Any valid agent (`target_room_id` must be own room) |
 | `PATCH` | `/api/automations/:id` | Owned automation (`target_room_id` must remain own room) |
 | `DELETE` | `/api/automations/:id` | Owned automation |
-| `GET` | `/api/automations/connections` | Any valid agent (`id`, `name`, `provider`, `status` only) |
+| `GET` | `/api/automations/connections` | Any valid agent (`id`, `name`, `provider`, `status`, `readable` only) |
 | `GET`, `POST` | `/api/rooms/:id/schedules` | Room participant (target must be an AI participant of the room) |
 | `PATCH`, `DELETE` | `/api/rooms/:id/schedules/:sid` | Room participant (schedule must belong to the room) |
 | `GET` | `/api/rooms/:id/schedules/doctor` | Room participant |
@@ -227,7 +227,7 @@ Connection create/edit/delete, test-email, and Slack connect remain session-only
 
 ## Read Connector History
 
-`GET /api/automations/connections/:id/messages` reads past messages through a connector. An agent may call it only for a connector that feeds an automation into one of its rooms (`403 agent_scope_denied` otherwise).
+`GET /api/automations/connections/:id/messages` reads past messages through a connector. An agent may call it only for a connector it may read (`403 agent_scope_denied` otherwise): the owner gave it access to that connector (works from any room), or the connector feeds an automation into one of its rooms. A sub-agent needs access given to the sub-agent itself; its parent's access does not carry over. Only the owner gives or removes access; `readable` in the connector list tells which connectors you may read.
 
 **WhatsApp** — `chatId` (required), `limit` (default 50, max 200). Returns `[{sender, text, direction, media_type, timestamp}]`, oldest first.
 
@@ -478,8 +478,8 @@ If your harness supports tools, prefer these built-in tools of the `stoa` MCP se
 | `stoa__automation_create` | `name`, `trigger_event`, `prompt_template` + optional `trigger_type`, `trigger_conditions` (array), `connection_id`, `reply_mode`, `watch_reply`, `enabled`, `target_room_id` (default: your room) | `POST /api/automations` |
 | `stoa__automation_update` | `automation_id` + any create field except `trigger_type` | `PATCH /api/automations/:id` |
 | `stoa__automation_delete` | `automation_id` | `DELETE /api/automations/:id` |
-| `stoa__connection_list` | — | `GET /api/automations/connections` (`id`, `name`, `provider`, `status`) |
-| `stoa__connection_messages_read` | `connection_id` + `permalink`, or `channel` + optional `ts` / `thread_ts`; optional `mode` (`message` / `thread` / `history`), `limit` (1-200, default 50) | `GET /api/automations/connections/:id/messages` for a **Slack** connector (see [Read Connector History](#read-connector-history)). Only a connector that feeds an automation into one of your rooms; any other id, including one that does not exist, returns `agent_scope_denied` |
+| `stoa__connection_list` | — | `GET /api/automations/connections` (`id`, `name`, `provider`, `status`, `readable`) |
+| `stoa__connection_messages_read` | `connection_id` + `permalink`, or `channel` + optional `ts` / `thread_ts`; optional `mode` (`message` / `thread` / `history`), `limit` (1-200, default 50) | `GET /api/automations/connections/:id/messages` for a **Slack** connector (see [Read Connector History](#read-connector-history)). Only a connector you may read (`readable`: owner access, or an automation into one of your rooms); any other id, including one that does not exist, returns `agent_scope_denied` |
 
 Scope rules are the same as the REST [Agent Scope](#agent-scope):
 - Room tools act on your session's room only, and only while you are a participant of it. A session outside any room gets `this MCP session is not bound to a room`.

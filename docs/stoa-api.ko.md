@@ -155,12 +155,12 @@ x-file-name: 파일명.확장자
 | `GET`, `PUT` | `/api/actors/:id/system-prompt` | 자신의 액터 |
 | `GET`, `PUT` | `/api/sub-agents/:id/memory` | 소유한 서브에이전트 |
 | `POST` | `/api/sub-agents/:id/avatar` | 소유한 서브에이전트 (부모 시크릿 사용 가능); body 한도 512 KB |
-| `GET` | `/api/automations/connections/:id/messages` | 연결된 자동화 룸 ([커넥터 히스토리 읽기](#커넥터-히스토리-읽기) 참조) |
+| `GET` | `/api/automations/connections/:id/messages` | 읽을 수 있는 커넥터: 소유자 권한, 또는 자신의 룸으로 가는 자동화 ([커넥터 히스토리 읽기](#커넥터-히스토리-읽기) 참조) |
 | `GET` | `/api/automations` | 유효한 에이전트 (서버가 자신의 룸만 필터링) |
 | `POST` | `/api/automations` | 유효한 에이전트 (`target_room_id`는 자신의 룸이어야 함) |
 | `PATCH` | `/api/automations/:id` | 소유한 자동화 (`target_room_id`는 자신의 룸으로 유지되어야 함) |
 | `DELETE` | `/api/automations/:id` | 소유한 자동화 |
-| `GET` | `/api/automations/connections` | 유효한 에이전트 (`id`, `name`, `provider`, `status`만) |
+| `GET` | `/api/automations/connections` | 유효한 에이전트 (`id`, `name`, `provider`, `status`, `readable`만) |
 | `GET`, `POST` | `/api/rooms/:id/schedules` | 룸 참가자 (대상은 해당 룸의 AI 참가자여야 함) |
 | `PATCH`, `DELETE` | `/api/rooms/:id/schedules/:sid` | 룸 참가자 (스케줄이 해당 룸에 속해야 함) |
 | `GET` | `/api/rooms/:id/schedules/doctor` | 룸 참가자 |
@@ -185,7 +185,7 @@ x-file-name: 파일명.확장자
 
 ## 커넥터 히스토리 읽기
 
-`GET /api/automations/connections/:id/messages`는 커넥터를 통해 과거 메시지를 읽습니다. 에이전트는 자신의 룸에 자동화를 전달하는 커넥터에 대해서만 호출할 수 있습니다 (그 외에는 `403 agent_scope_denied`).
+`GET /api/automations/connections/:id/messages`는 커넥터를 통해 과거 메시지를 읽습니다. 에이전트는 읽을 수 있는 커넥터에 대해서만 호출할 수 있습니다 (그 외에는 `403 agent_scope_denied`): 소유자가 해당 커넥터 접근 권한을 준 경우(어느 룸에서든 가능), 또는 커넥터가 자신의 룸에 자동화를 전달하는 경우입니다. 서브 에이전트는 서브 에이전트 자신에게 주어진 권한이 필요하며, 부모의 권한은 이어지지 않습니다. 권한 부여와 회수는 소유자만 할 수 있고, 커넥터 목록의 `readable`로 읽을 수 있는 커넥터를 알 수 있습니다.
 
 **WhatsApp** — `chatId` (필수), `limit` (기본값 50, 최대 200). `[{sender, text, direction, media_type, timestamp}]`를 오래된 순서로 반환합니다.
 
@@ -352,8 +352,8 @@ curl -s -X PATCH "$BASE_URL/api/rooms/$STOA_ROOM_ID/schedules/7" \
 | `stoa__automation_create` | `name`, `trigger_event`, `prompt_template` + 선택적으로 `trigger_type`, `trigger_conditions` (배열), `connection_id`, `reply_mode`, `watch_reply`, `enabled`, `target_room_id` (기본: 내 룸) | `POST /api/automations` |
 | `stoa__automation_update` | `automation_id` + `trigger_type`을 제외한 생성 필드 중 하나 | `PATCH /api/automations/:id` |
 | `stoa__automation_delete` | `automation_id` | `DELETE /api/automations/:id` |
-| `stoa__connection_list` | — | `GET /api/automations/connections` (`id`, `name`, `provider`, `status`) |
-| `stoa__connection_messages_read` | `connection_id` + `permalink`, 또는 `channel` + 선택적 `ts` / `thread_ts`; 선택적 `mode` (`message` / `thread` / `history`), `limit` (1-200, 기본값 50) | **Slack** 커넥터용 `GET /api/automations/connections/:id/messages` ([커넥터 히스토리 읽기](#커넥터-히스토리-읽기) 참조). 자신의 룸에 자동화를 전달하는 커넥터만 허용; 그 외 id(존재하지 않는 id 포함)는 `agent_scope_denied` 반환 |
+| `stoa__connection_list` | — | `GET /api/automations/connections` (`id`, `name`, `provider`, `status`, `readable`) |
+| `stoa__connection_messages_read` | `connection_id` + `permalink`, 또는 `channel` + 선택적 `ts` / `thread_ts`; 선택적 `mode` (`message` / `thread` / `history`), `limit` (1-200, 기본값 50) | **Slack** 커넥터용 `GET /api/automations/connections/:id/messages` ([커넥터 히스토리 읽기](#커넥터-히스토리-읽기) 참조). 읽을 수 있는 커넥터만 허용 (`readable`: 소유자 권한, 또는 자신의 룸으로 가는 자동화); 그 외 id(존재하지 않는 id 포함)는 `agent_scope_denied` 반환 |
 
 스코프 규칙은 REST [에이전트 스코프](#에이전트-스코프)와 동일합니다:
 - 룸 도구는 세션 룸에서만 작동하며 참여자인 동안에만 유효합니다. 룸 외부 세션에는 `this MCP session is not bound to a room`이 반환됩니다.
