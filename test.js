@@ -3480,6 +3480,325 @@ async function runAsyncUnitTests() {
     });
   }
 
+  await uta('mail host guard — private/loopback/CGNAT/ULA/mapped refused, unresolvable refused, public pinned with servername', async () => {
+    const { resolvePublicMailHost, isPrivateAddress, isPrivateHostLiteral, pinnedHost } = require('./lib/mail-host-guard');
+    for (const ip of ['127.0.0.1', '10.1.2.3', '172.16.0.1', '172.31.255.255', '192.168.1.1', '169.254.169.254', '100.73.185.70', '0.0.0.0', '224.0.0.1', '255.255.255.255', '::1', '::', 'fd12::1', 'fe80::1', '::ffff:127.0.0.1', '::ffff:10.0.0.1', 'not-an-ip']) {
+      assert.strictEqual(isPrivateAddress(ip), true, ip);
+    }
+    for (const ip of ['93.184.216.34', '172.32.0.1', '100.128.0.1', '2607:f8b0:4004:c1b::6c', '::ffff:93.184.216.34']) assert.strictEqual(isPrivateAddress(ip), false, ip);
+    assert.deepStrictEqual(['localhost', 'a.localhost', '[::1]', '127.0.0.1', '192.168.0.9', 'imap.gmail.com', '93.184.216.34'].map(isPrivateHostLiteral), [true, true, true, true, true, false, false]);
+
+    const lookups = [];
+    const fake = (answers) => async (host, opts) => { lookups.push([host, opts]); if (answers instanceof Error) throw answers; return answers; };
+    assert.deepStrictEqual(await resolvePublicMailHost('imap.example.com', { lookup: fake([{ address: '93.184.216.34', family: 4 }]) }), { host: 'imap.example.com', address: '93.184.216.34' });
+    assert.deepStrictEqual(lookups.pop(), ['imap.example.com', { all: true }]);
+    assert.match((await resolvePublicMailHost('rebind.example.com', { lookup: fake([{ address: '93.184.216.34', family: 4 }, { address: '127.0.0.1', family: 4 }]) })).error, /private\/loopback/, 'one private answer is enough to refuse');
+    assert.match((await resolvePublicMailHost('v6.example.com', { lookup: fake([{ address: 'fd00::5', family: 6 }]) })).error, /private\/loopback/);
+    const nx = await resolvePublicMailHost('nx.example.com', { lookup: fake(Object.assign(new Error('getaddrinfo ENOTFOUND nx.example.com'), { code: 'ENOTFOUND' })) });
+    assert.deepStrictEqual(nx, { error: 'Cannot resolve mail host' }, 'resolver message (with the host) is not echoed');
+    const before = lookups.length;
+    for (const bad of ['', '   ', 'a b.com', 'x.com/path', 'evil.com\r\nA1 LOGOUT', 'a'.repeat(254), null, 42]) {
+      assert.deepStrictEqual(await resolvePublicMailHost(bad, { lookup: fake([{ address: '93.184.216.34' }]) }), { error: 'Invalid mail host' }, String(bad));
+    }
+    assert.strictEqual(lookups.length, before, 'invalid names never reach DNS');
+    assert.deepStrictEqual(pinnedHost({ host: 'imap.example.com', address: '93.184.216.34' }), { host: '93.184.216.34', servername: 'imap.example.com' });
+    assert.deepStrictEqual(pinnedHost({ host: '93.184.216.34', address: '93.184.216.34' }), { host: '93.184.216.34' }, 'no TLS servername for an IP literal');
+  });
+
+  await uta('email history — resolveQuery: modes, defaults, field/mode mismatches, dates, uid, limit', async () => {
+    const { resolveQuery } = require('./lib/email-history');
+    const d = resolveQuery({}, 'Archive');
+    assert.deepStrictEqual([d.mode, d.folder, d.limit, d.unreadOnly, d.uid], ['list', 'Archive', 20, false, null]);
+    const s = resolveQuery({ mode: 'search', from: ' budi@x.com ', subject: 'Invoice', since: '2026-12-01', before: '2026-12-14', unread_only: 'true', limit: '50', folder: ' Sent ' });
+    assert.deepStrictEqual([s.from, s.subject, s.since.toISOString(), s.before.toISOString(), s.unreadOnly, s.limit, s.folder],
+      ['budi@x.com', 'Invoice', '2026-12-01T00:00:00.000Z', '2026-12-14T00:00:00.000Z', true, 50, 'Sent']);
+    assert.strictEqual(resolveQuery({ mode: 'message', uid: '42' }).uid, 42);
+    assert.strictEqual(resolveQuery({ mode: 'message', uid: 4294967295 }).uid, 4294967295);
+    for (const [input, re] of [
+      [{ mode: 'thread' }, /mode must be one of list, search, message/],
+      [{ mode: 'message' }, /uid .* is required/],
+      [{ mode: 'message', uid: 0 }, /uid/], [{ mode: 'message', uid: -3 }, /uid/], [{ mode: 'message', uid: 1.5 }, /uid/],
+      [{ mode: 'message', uid: '1e3' }, /uid/], [{ mode: 'message', uid: 4294967296 }, /uid/],
+      [{ uid: 5 }, /uid is only used with mode message/],
+      [{ from: 'x' }, /from is only used with mode search/],
+      [{ mode: 'message', uid: 1, since: '2026-01-01' }, /since is only used with mode search/],
+      [{ mode: 'search', since: '2026-13-01' }, /since must be a date YYYY-MM-DD/],
+      [{ mode: 'search', before: '2026-02-30' }, /before must be a date/],
+      [{ mode: 'search', since: '01-12-2026' }, /since must be a date/],
+      [{ mode: 'search', since: '2026-12-14', before: '2026-12-01' }, /since must be earlier than before/],
+      [{ mode: 'search', subject: 'a'.repeat(201) }, /subject must be text of at most 200/],
+      [{ mode: 'search', from: 'x\r\nA1 STORE 1 +FLAGS (\\Deleted)' }, /from must be text/],
+      [{ folder: 'a'.repeat(201) }, /folder must be a mailbox name of at most 200/],
+      [{ folder: 'INBOX\r\nA2 DELETE INBOX' }, /folder must be/],
+      [{ folder: 42 }, /folder must be/],
+      [{ unread_only: 'maybe' }, /unread_only must be true or false/],
+      [{ mode: 'message', uid: 3, unread_only: true }, /unread_only is not used with mode message/],
+      [{ limit: 0 }, /limit must be an integer 1-200/], [{ limit: 201 }, /limit/], [{ limit: '20x' }, /limit/],
+      [{ mode: 'message', uid: 3, limit: 5 }, /limit is not used with mode message/],
+    ]) assert.match(resolveQuery(input).error || '', re, JSON.stringify(input));
+  });
+
+  await uta('email history — read() against a mock ImapFlow: list/search/message, read-only + peek, truncation, attachment metadata, cleanup, timeout, one session, no secret leak', async () => {
+    const { createEmailHistory, TEXT_MAX, SOURCE_MAX } = require('./lib/email-history');
+    const PASSWORD = 'hunter2-must-not-leak';
+    const mime = (subject, body, extra = '') => Buffer.from(`From: Budi <budi@vendor.example>\r\nTo: ops@stoa.example\r\nSubject: ${subject}\r\nMessage-ID: <m${subject.length}@vendor.example>\r\n${extra}\r\n${body}`);
+    const att = { type: 'multipart/mixed', childNodes: [{ type: 'text/plain', part: '1', size: 10 }, { type: 'application/pdf', part: '2', disposition: 'attachment', dispositionParameters: { filename: 'invoice.pdf' }, size: 48213 }, { type: 'image/png', part: '3', disposition: 'inline', parameters: { name: 'logo.png' }, size: 912 }] };
+    const store = () => ({
+      INBOX: [
+        { uid: 11, flags: new Set(['\\Seen']), envelope: { from: [{ name: 'Budi', address: 'budi@vendor.example' }], to: [{ address: 'ops@stoa.example' }], subject: 'Invoice Desember', date: new Date('2026-12-10T03:00:00Z'), messageId: '<inv@vendor.example>' }, bodyStructure: att, source: mime('Invoice Desember', 'Terlampir invoice.\r\n') },
+        { uid: 12, flags: new Set(), envelope: { from: [{ name: 'Sari', address: 'sari@client.example' }], to: [{ address: 'ops@stoa.example' }], cc: [{ name: 'Andi', address: 'andi@client.example' }], subject: 'Re: jadwal', date: new Date('2026-12-12T08:00:00Z'), messageId: '<re@client.example>', inReplyTo: '<orig@stoa.example>' }, bodyStructure: { type: 'text/html', size: 300 }, source: mime('Re: jadwal', '<html><head><style>p{color:red}</style></head><body><p>Halo &amp; selamat <b>pagi</b></p><script>alert(1)</script></body></html>', 'Content-Type: text/html; charset=utf-8\r\n') },
+        { uid: 13, flags: new Set(), envelope: { from: [{ address: 'log@ci.example' }], subject: 'Build log', date: new Date('2026-12-13T08:00:00Z') }, bodyStructure: { type: 'text/plain', size: 70000 }, source: mime('Build log', 'x'.repeat(TEXT_MAX + 5000)) },
+      ],
+      Archive: [{ uid: 3, flags: new Set(['\\Seen']), envelope: { subject: 'old', date: new Date('2025-01-01T00:00:00Z') }, bodyStructure: { type: 'text/plain' }, source: mime('old', 'old') }],
+    });
+    // A server model: EXAMINE (readOnly) never changes flags; with SELECT a non-PEEK body fetch would set \Seen.
+    function mockImap({ fail = null, hang = null, boxes = null } = {}) {
+      const st = { opts: null, mail: store(), calls: [], logout: 0, closed: 0, released: 0, lockOpts: null, selected: null };
+      const forbidden = (name) => async () => { st.calls.push(name); throw new Error(`${name} must never be called`); };
+      const client = {
+        on() {},
+        async connect() {
+          st.calls.push('connect');
+          if (hang === 'connect') return new Promise(() => {});
+          if (fail === 'auth') throw Object.assign(new Error(`Authentication failed for ops@stoa.example at imap.internal.corp (${PASSWORD})`), { authenticationFailed: true });
+          if (fail === 'refused') throw Object.assign(new Error('connect ECONNREFUSED 10.9.8.7:993'), { code: 'ECONNREFUSED' });
+        },
+        async list() { st.calls.push('list'); return (boxes || Object.keys(st.mail)).map(path => ({ path, flags: new Set(path === 'NoSel' ? ['\\Noselect'] : []) })); },
+        async getMailboxLock(path, o) { st.calls.push('lock'); st.lockOpts = o; st.selected = path; return { release() { st.released++; } }; },
+        async search(c, o) {
+          st.calls.push('search'); st.searchArgs = [c, o];
+          if (fail === 'search') throw Object.assign(new Error(`NO [SERVERBUG] ${PASSWORD} imap.internal.corp`), { code: 'ServerBug' });
+          return st.mail[st.selected].filter(m => (c.seen === false ? !m.flags.has('\\Seen') : true)
+            && (!c.from || JSON.stringify(m.envelope.from || '').includes(c.from)) && (!c.subject || (m.envelope.subject || '').includes(c.subject))
+            && (!c.since || m.envelope.date >= c.since) && (!c.before || m.envelope.date < c.before)).map(m => m.uid);
+        },
+        async *fetch(range, q, o) {
+          st.calls.push('fetch'); st.fetchArgs = [range, q, o];
+          for (const uid of range.split(',').map(Number)) {
+            const m = st.mail[st.selected].find(x => x.uid === uid);
+            if (m) yield { uid: m.uid, flags: new Set(m.flags), envelope: m.envelope, bodyStructure: m.bodyStructure };
+          }
+        },
+        async fetchOne(uid, q, o) {
+          st.calls.push('fetchOne'); st.fetchOneArgs = [uid, q, o];
+          if (hang === 'fetchOne') return new Promise(() => {});
+          const m = st.mail[st.selected].find(x => x.uid === Number(uid));
+          if (!m) return false;
+          if (q.source && !st.lockOpts?.readOnly) m.flags.add('\\Seen');
+          const src = q.source?.maxLength ? m.source.subarray(0, q.source.maxLength) : m.source;
+          return { uid: m.uid, flags: new Set(m.flags), envelope: m.envelope, bodyStructure: m.bodyStructure, source: src };
+        },
+        messageFlagsAdd: forbidden('messageFlagsAdd'), messageFlagsRemove: forbidden('messageFlagsRemove'), messageFlagsSet: forbidden('messageFlagsSet'),
+        messageMove: forbidden('messageMove'), messageDelete: forbidden('messageDelete'), messageCopy: forbidden('messageCopy'),
+        async logout() { st.logout++; st.calls.push('logout'); },
+        close() { st.closed++; st.calls.push('close'); },
+      };
+      return { st, createClient: (opts) => { st.opts = opts; return client; } };
+    }
+    const rows = {
+      7: { id: 7, provider: 'email', status: 'connected', credentials: JSON.stringify({ user: 'ops@stoa.example', password: 'enc:' + PASSWORD }), metadata: JSON.stringify({ host: 'imap.vendor-mail.example', port: 993, folder: 'INBOX', allowedSenders: ['nobody@else.example'] }) },
+      8: { id: 8, provider: 'email', status: 'error', credentials: '{}', metadata: '{}' },
+      9: { id: 9, provider: 'slack', status: 'connected' },
+      10: { id: 10, provider: 'email', status: 'connected', credentials: JSON.stringify({ user: 'u', password: 'enc:broken' }), metadata: JSON.stringify({ host: 'imap.vendor-mail.example' }) },
+    };
+    const logs = [];
+    const mk = (mock, extra = {}) => createEmailHistory({
+      getConnectionRow: (id) => rows[id],
+      decryptPassword: (v) => { if (v === 'enc:broken') throw new Error('bad decrypt'); return v.replace(/^enc:/, ''); },
+      resolveHost: async (h) => (h === 'imap.vendor-mail.example' ? { host: h, address: '93.184.216.34' } : { error: 'Mail host resolves to a private/loopback address' }),
+      createClient: mock.createClient,
+      log: { error: (m) => logs.push(m) },
+      ...extra,
+    });
+
+    // list: newest first, pinned address + servername, read-only lock, released, logged out; allowedSenders does not filter.
+    let m = mockImap();
+    let r = await mk(m).read(7, {});
+    assert.strictEqual(r.status, 200, JSON.stringify(r));
+    assert.deepStrictEqual(r.body.messages.map(x => [x.uid, x.from, x.unread, x.has_attachments]), [[13, 'log@ci.example', true, false], [12, 'Sari <sari@client.example>', true, false], [11, 'Budi <budi@vendor.example>', false, true]]);
+    assert.deepStrictEqual([r.body.connection_id, r.body.folder, r.body.has_more, r.body.messages[1].date, r.body.messages[1].to], [7, 'INBOX', false, '2026-12-12T08:00:00.000Z', ['ops@stoa.example']]);
+    assert.deepStrictEqual([m.st.opts.host, m.st.opts.servername, m.st.opts.auth, m.st.opts.tls.rejectUnauthorized], ['93.184.216.34', 'imap.vendor-mail.example', { user: 'ops@stoa.example', pass: PASSWORD }, true]);
+    assert.deepStrictEqual([m.st.lockOpts, m.st.released, m.st.logout], [{ readOnly: true }, 1, 1]);
+    assert.deepStrictEqual(m.st.searchArgs, [{ all: true }, { uid: true }]);
+    assert.deepStrictEqual([m.st.fetchArgs[0], m.st.fetchArgs[2]], ['13,12,11', { uid: true }]);
+    assert.ok(!m.st.fetchArgs[1].source, 'list never downloads bodies');
+
+    // limit + has_more; other folder; folder not in the mailbox → 400 before any lock.
+    r = await mk(mockImap()).read(7, { limit: 2 });
+    assert.deepStrictEqual([r.body.messages.map(x => x.uid), r.body.has_more], [[13, 12], true]);
+    r = await mk(mockImap()).read(7, { folder: 'Archive' });
+    assert.deepStrictEqual([r.body.folder, r.body.messages.map(x => x.uid)], ['Archive', [3]]);
+    for (const folder of ['Trash', 'NoSel']) {
+      m = mockImap({ boxes: ['INBOX', 'NoSel'] });
+      r = await mk(m).read(7, { folder });
+      assert.deepStrictEqual([r.status, r.body.code], [400, 'email_folder_not_found'], folder);
+      assert.ok(!m.st.calls.includes('lock') && m.st.logout === 1, 'no mailbox opened, still logged out');
+    }
+
+    // search: criteria passed to IMAP SEARCH; unread_only maps to seen:false.
+    m = mockImap();
+    r = await mk(m).read(7, { mode: 'search', from: 'sari@client', since: '2026-12-11', before: '2026-12-13', unread_only: true });
+    assert.deepStrictEqual(r.body.messages.map(x => x.uid), [12]);
+    assert.deepStrictEqual(m.st.searchArgs[0], { from: 'sari@client', since: new Date('2026-12-11T00:00:00Z'), before: new Date('2026-12-13T00:00:00Z'), seen: false });
+    r = await mk(mockImap()).read(7, { mode: 'search', subject: 'tidak ada' });
+    assert.deepStrictEqual([r.status, r.body.messages, r.body.has_more], [200, [], false]);
+
+    // message: headers, plain text via mailparser, attachments from BODYSTRUCTURE only, \Seen untouched.
+    m = mockImap();
+    r = await mk(m).read(7, { mode: 'message', uid: 11 });
+    assert.strictEqual(r.status, 200, JSON.stringify(r));
+    assert.deepStrictEqual([r.body.uid, r.body.from, r.body.subject, r.body.message_id, r.body.text.trim(), r.body.text_truncated, r.body.unread],
+      [11, 'Budi <budi@vendor.example>', 'Invoice Desember', '<inv@vendor.example>', 'Terlampir invoice.', false, false]);
+    assert.deepStrictEqual(r.body.attachments, [{ filename: 'invoice.pdf', mimetype: 'application/pdf', size: 48213 }, { filename: 'logo.png', mimetype: 'image/png', size: 912 }]);
+    assert.deepStrictEqual(m.st.fetchOneArgs[1].source, { maxLength: SOURCE_MAX }, 'source capped');
+    assert.ok(!('bodyParts' in m.st.fetchOneArgs[1]), 'attachment contents never fetched');
+    r = await mk(m).read(7, { mode: 'message', uid: 12 });
+    assert.deepStrictEqual([r.body.text, r.body.cc, r.body.in_reply_to, r.body.unread], ['Halo & selamat pagi', ['Andi <andi@client.example>'], '<orig@stoa.example>', true]);
+    assert.strictEqual(m.st.mail.INBOX.find(x => x.uid === 12).flags.has('\\Seen'), false, 'reading did not mark it read');
+    assert.ok(!m.st.calls.some(c => /^message(Flags|Move|Delete|Copy)/.test(c)), 'no flag/move/delete call');
+    r = await mk(mockImap()).read(7, { mode: 'message', uid: 13 });
+    assert.deepStrictEqual([r.body.text.length, r.body.text_truncated], [TEXT_MAX, true]);
+    m = mockImap();
+    r = await mk(m).read(7, { mode: 'message', uid: 999 });
+    assert.deepStrictEqual([r.status, r.body.code, m.st.released, m.st.logout], [404, 'email_message_not_found', 1, 1]);
+
+    // Not connected / bad credentials / wrong provider / rejected host: no IMAP client is created.
+    m = mockImap();
+    for (const [id, input, status, code] of [[8, {}, 409, 'not_connected'], [10, {}, 409, 'email_credentials_invalid'], [9, {}, 400, undefined], [404, {}, 404, undefined], [7, { mode: 'history' }, 400, undefined]]) {
+      r = await mk(m).read(id, input);
+      assert.deepStrictEqual([r.status, r.body.code], [status, code], `conn ${id}`);
+    }
+    assert.strictEqual(m.st.opts, null);
+    const hostRow = rows[7]; rows[7] = { ...hostRow, metadata: JSON.stringify({ host: '10.0.0.5' }) };
+    try {
+      r = await mk(m).read(7, {});
+      assert.deepStrictEqual([r.status, r.body.code], [409, 'email_host_rejected']);
+      assert.strictEqual(m.st.opts, null, 'never connects to a private host');
+    } finally { rows[7] = hostRow; }
+
+    // IMAP errors: auth → 409, others → 502; neither leaks the password, host or server text; cleanup always runs.
+    logs.length = 0;
+    for (const [mock, status, code] of [[mockImap({ fail: 'auth' }), 409, 'email_auth_failed'], [mockImap({ fail: 'refused' }), 502, 'email_error'], [mockImap({ fail: 'search' }), 502, 'email_error']]) {
+      r = await mk(mock).read(7, {});
+      assert.deepStrictEqual([r.status, r.body.code], [status, code]);
+      assert.strictEqual(mock.st.logout, 1, `${code}: logout in finally`);
+      if (mock.st.calls.includes('lock')) assert.strictEqual(mock.st.released, 1, 'lock released on error');
+      for (const s of [JSON.stringify(r.body), ...logs]) assert.ok(!/hunter2|imap\.internal|vendor-mail|10\.9\.8\.7|SERVERBUG/.test(s), s);
+    }
+    assert.match(r.body.error, /IMAP request failed \(ServerBug\)/);
+
+    // Timeout: the session is closed, the result is 504, logout still attempted, the slot is freed.
+    m = mockImap({ hang: 'fetchOne' });
+    const hist = mk(m, { timeoutMs: 80 });
+    const t0 = Date.now();
+    r = await hist.read(7, { mode: 'message', uid: 11 });
+    assert.deepStrictEqual([r.status, r.body.code], [504, 'email_timeout']);
+    assert.ok(Date.now() - t0 < 3000, 'does not wait past the timeout');
+    assert.ok(m.st.closed >= 1 && m.st.logout === 1, 'closed and logged out');
+
+    // One IMAP session per connection: a second read meanwhile → 429; other connections and later reads go through.
+    const slow = mockImap({ hang: 'connect' });
+    const shared = mk(slow, { timeoutMs: 150 });
+    const first = shared.read(7, {});
+    const second = await shared.read(7, {});
+    assert.deepStrictEqual([second.status, second.body.code], [429, 'email_busy']);
+    assert.strictEqual(slow.st.calls.filter(c => c === 'connect').length, 1, 'the refused call opened no session');
+    assert.strictEqual((await shared.read(8, {})).body.code, 'not_connected', 'another connection is not blocked');
+    assert.strictEqual((await first).status, 504);
+    const again = mockImap();
+    r = await mk(again).read(7, {});
+    assert.strictEqual(r.status, 200);
+    slow.st.calls.length = 0;
+    assert.strictEqual((await shared.read(7, {})).status, 504, 'slot freed after the first read ended');
+    assert.strictEqual(slow.st.calls.filter(c => c === 'connect').length, 1);
+  });
+
+  await uta('connection messages — dispatch by provider, fields of the other provider refused, unknown provider 400', async () => {
+    const { createConnectionMessages } = require('./lib/connection-messages');
+    const seen = [];
+    const reader = (name) => ({ read: async (id, input) => { seen.push([name, id, input]); return { status: 200, body: { from: name } }; } });
+    const providers = { 1: 'slack', 2: 'email', 3: 'whatsapp' };
+    const cm = createConnectionMessages({ getProvider: (id) => providers[id] || null, slackHistory: reader('slack'), emailHistory: reader('email') });
+    assert.deepStrictEqual(await cm.read(1, { permalink: 'p', mode: 'thread', limit: 5, folder: '' }), { status: 200, body: { from: 'slack' } });
+    assert.deepStrictEqual(await cm.read(2, { mode: 'search', from: 'a', unread_only: false, channel: null }), { status: 200, body: { from: 'email' } });
+    assert.deepStrictEqual(seen, [['slack', 1, { permalink: 'p', mode: 'thread', limit: 5 }], ['email', 2, { mode: 'search', from: 'a', unread_only: false }]]);
+    let r = await cm.read(2, { permalink: 'https://x.slack.com/archives/C1/p1', channel: 'C0123' });
+    assert.deepStrictEqual(r.status, 400);
+    assert.match(r.body.error, /^permalink, channel are not used with an email connector \(email fields: folder, uid/);
+    r = await cm.read(1, { uid: 4 });
+    assert.match(r.body.error, /^uid is not used with a slack connector \(slack fields: permalink/);
+    r = await cm.read(3, {});
+    assert.deepStrictEqual([r.status, r.body.error], [400, 'connection 3 is a whatsapp connector; messages can be read from slack and email connectors only']);
+    assert.strictEqual((await cm.read(99, {})).status, 404);
+    assert.strictEqual(seen.length, 2, 'refused calls reach no reader');
+  });
+
+  await uta('email history — real ImapFlow on the wire: EXAMINE (read-only), UID SEARCH, BODY.PEEK fetch, LOGOUT; no STORE/COPY/MOVE/EXPUNGE', async () => {
+    const tcp = require('net');
+    const { createEmailHistory } = require('./lib/email-history');
+    const msg = Buffer.from('From: Budi <budi@vendor.example>\r\nTo: ops@stoa.example\r\nSubject: Halo\r\nMessage-ID: <w1@vendor.example>\r\n\r\nIsi pesan wire.\r\n');
+    const commands = [];
+    const srv = tcp.createServer((sock) => {
+      let buf = '';
+      const w = (s) => sock.write(s + '\r\n');
+      w('* OK [CAPABILITY IMAP4rev1 UIDPLUS] fake ready');
+      sock.on('data', (d) => {
+        buf += d.toString('latin1');
+        let i;
+        while ((i = buf.indexOf('\r\n')) !== -1) {
+          const line = buf.slice(0, i); buf = buf.slice(i + 2);
+          const [tag, ...rest] = line.split(' ');
+          const cmd = rest.join(' ');
+          const verb = (rest[0] === 'UID' ? `UID ${rest[1]}` : rest[0] || '').toUpperCase();
+          commands.push(cmd.replace(/^LOGIN .*/i, 'LOGIN ***'));
+          if (verb === 'CAPABILITY') { w('* CAPABILITY IMAP4rev1 UIDPLUS'); w(`${tag} OK done`); }
+          else if (verb === 'LOGIN') w(`${tag} OK [CAPABILITY IMAP4rev1 UIDPLUS] logged in`);
+          else if (verb === 'LIST') { w('* LIST (\\HasNoChildren) "/" INBOX'); w('* LIST (\\HasNoChildren) "/" Arsip'); w(`${tag} OK done`); }
+          else if (verb === 'EXAMINE' || verb === 'SELECT') { w('* 1 EXISTS'); w('* FLAGS (\\Seen \\Answered)'); w('* OK [UIDVALIDITY 7] ok'); w('* OK [UIDNEXT 43] ok'); w(`${tag} OK [${verb === 'EXAMINE' ? 'READ-ONLY' : 'READ-WRITE'}] done`); }
+          else if (verb === 'UID SEARCH') { w('* SEARCH 42'); w(`${tag} OK done`); }
+          else if (verb === 'UID FETCH') {
+            const wantsBody = /BODY(\.PEEK)?\[/i.test(cmd);
+            const env = '("Mon, 14 Dec 2026 10:00:00 +0000" "Halo" (("Budi" NIL "budi" "vendor.example")) NIL NIL (("Ops" NIL "ops" "stoa.example")) NIL NIL NIL "<w1@vendor.example>")';
+            const bs = '("text" "plain" ("charset" "utf-8") NIL NIL "7bit" 17 1 NIL NIL NIL NIL)';
+            if (wantsBody) {
+              sock.write(`* 1 FETCH (UID 42 FLAGS () ENVELOPE ${env} BODYSTRUCTURE ${bs} BODY[]<0> {${msg.length}}\r\n`);
+              sock.write(msg); w(')');
+            } else w(`* 1 FETCH (UID 42 FLAGS () ENVELOPE ${env} BODYSTRUCTURE ${bs})`);
+            w(`${tag} OK done`);
+          }
+          else if (verb === 'LOGOUT') { w('* BYE bye'); w(`${tag} OK done`); sock.end(); }
+          else w(`${tag} OK done`);
+        }
+      });
+      sock.on('error', () => {});
+    });
+    await new Promise(r => srv.listen(0, '127.0.0.1', r));
+    const port = srv.address().port;
+    const row = { id: 5, provider: 'email', status: 'connected', credentials: JSON.stringify({ user: 'ops@stoa.example', password: 'pw-wire' }), metadata: JSON.stringify({ host: 'imap.wire.example', port, secure: false }) };
+    const hist = createEmailHistory({
+      getConnectionRow: () => row, decryptPassword: (v) => v,
+      resolveHost: async (h) => ({ host: h, address: '127.0.0.1' }),
+      timeoutMs: 5000, log: { error: () => {} },
+    });
+    try {
+      const list = await hist.read(5, {});
+      assert.strictEqual(list.status, 200, JSON.stringify(list));
+      assert.deepStrictEqual(list.body.messages.map(m => [m.uid, m.from, m.subject, m.unread]), [[42, 'Budi <budi@vendor.example>', 'Halo', true]]);
+      const one = await hist.read(5, { mode: 'message', uid: 42 });
+      assert.strictEqual(one.status, 200, JSON.stringify(one));
+      assert.deepStrictEqual([one.body.text.trim(), one.body.to, one.body.message_id], ['Isi pesan wire.', ['Ops <ops@stoa.example>'], '<w1@vendor.example>']);
+      const folderMiss = await hist.read(5, { folder: 'Spam' });
+      assert.strictEqual(folderMiss.status, 400);
+      const opened = commands.filter(c => /^(EXAMINE|SELECT) /i.test(c));
+      assert.ok(opened.length === 2 && opened.every(c => /^EXAMINE /i.test(c)), `mailbox opened read-only: ${opened.join(' | ')}`);
+      const fetches = commands.filter(c => /^UID FETCH/i.test(c));
+      assert.ok(/BODY\.PEEK\[\]<0\.\d+>/i.test(fetches[1]), `body fetched with PEEK and a size cap: ${fetches[1]}`);
+      assert.ok(!/BODY\[/i.test(fetches.join(' ')), 'no non-PEEK body fetch');
+      assert.ok(!commands.some(c => /^(UID )?(STORE|COPY|MOVE|EXPUNGE)|^(DELETE|RENAME|APPEND)/i.test(c)), commands.join(' | '));
+      assert.strictEqual(commands.filter(c => /^LOGOUT/i.test(c)).length, 3, 'every session logged out');
+    } finally { srv.close(); }
+  });
+
   await uta('connection grants — validation, idempotent grant/revoke, parent grant not inherited, drop* clean up with foreign_keys OFF', async () => {
     const Database = require('better-sqlite3');
     const { createConnectionGrants } = require('./lib/connection-grants');
@@ -17032,7 +17351,7 @@ async function run() {
     } finally { srv.close(); }
   });
 
-  await test('GET /api/automations/connections/:id/messages — slack: invalid input 400, not connected 409, email 400, whatsapp unchanged', async () => {
+  await test('GET /api/automations/connections/:id/messages — slack: invalid input 400, not connected 409, email fields refused, whatsapp unchanged', async () => {
     const sdb = require('./db');
     const mk = (provider, status) => sdb.prepare("INSERT INTO automation_connections (name, provider, token_type, status) VALUES ('__test-slack-hist__', ?, 'bot', ?)").run(provider, status).lastInsertRowid;
     const slack = mk('slack', 'disconnected'), email = mk('email', 'disconnected'), wa = mk('whatsapp', 'disconnected');
@@ -17052,9 +17371,9 @@ async function run() {
       const nc = await req('GET', base(slack) + '?permalink=' + encodeURIComponent('https://x.slack.com/archives/C0123ABC/p1712345678123456'));
       assert.strictEqual(nc.status, 409, nc.raw);
       assert.strictEqual(nc.body.code, 'not_connected');
-      const em = await req('GET', base(email) + '?chatId=x');
-      assert.strictEqual(em.status, 400);
-      assert.match(em.body.error, /whatsapp and slack/);
+      const cross = await req('GET', base(slack) + '?channel=C0123ABC&folder=INBOX&uid=4');
+      assert.strictEqual(cross.status, 400, cross.raw);
+      assert.match(cross.body.error, /^folder, uid are not used with a slack connector/);
       sdb.prepare("INSERT INTO wa_incoming_messages (connection_id, chat_id, sender, text, msg_key, direction) VALUES (?, 'c1', 'Budi', 'halo', 'k-slack-hist', 'in')").run(wa);
       const w = await req('GET', base(wa) + '?chatId=c1');
       assert.strictEqual(w.status, 200, w.raw);
@@ -17063,6 +17382,44 @@ async function run() {
     } finally {
       sdb.prepare('DELETE FROM wa_incoming_messages WHERE connection_id=?').run(wa);
       sdb.prepare('DELETE FROM automation_connections WHERE id IN (?, ?, ?)').run(slack, email, wa);
+    }
+  });
+
+  await test('GET /api/automations/connections/:id/messages — email: params validated (400), slack fields refused, not connected 409, no IMAP session opened', async () => {
+    const sdb = require('./db');
+    const meta = JSON.stringify({ host: 'imap.gmail.com', port: 993, folder: 'INBOX', allowedSenders: ['a@b.com'] });
+    const email = sdb.prepare("INSERT INTO automation_connections (name, provider, token_type, status, credentials, metadata) VALUES ('__test-email-hist__', 'email', 'password', 'disconnected', '{}', ?)").run(meta).lastInsertRowid;
+    const base = `/api/automations/connections/${email}/messages`;
+    try {
+      for (const [q, re] of [
+        ['?mode=thread', /mode must be one of list, search, message for an email connector/],
+        ['?mode=message', /uid .* is required for mode message/],
+        ['?mode=message&uid=abc', /uid/],
+        ['?mode=message&uid=0', /uid/],
+        ['?uid=3', /uid is only used with mode message/],
+        ['?from=budi', /from is only used with mode search/],
+        ['?mode=search&since=2026-13-01', /since must be a date YYYY-MM-DD/],
+        ['?mode=search&since=2026-12-14&before=2026-12-01', /since must be earlier than before/],
+        ['?mode=search&subject=' + 'a'.repeat(201), /subject must be text of at most 200/],
+        ['?folder=' + 'f'.repeat(201), /folder must be a mailbox name/],
+        ['?folder=' + encodeURIComponent('INBOX\r\nA1 DELETE INBOX'), /folder must be/],
+        ['?unread_only=maybe', /unread_only must be true or false/],
+        ['?limit=0', /limit must be an integer 1-200/],
+        ['?limit=201', /limit must be an integer 1-200/],
+        ['?permalink=' + encodeURIComponent('https://x.slack.com/archives/C0123ABC/p1712345678123456'), /^permalink is not used with an email connector/],
+        ['?channel=C0123ABC&ts=1.2', /^channel, ts are not used with an email connector/],
+      ]) {
+        const r = await req('GET', base + q);
+        assert.strictEqual(r.status, 400, q + ' ' + r.raw);
+        assert.match(r.body.error, re, q);
+      }
+      for (const q of ['', '?mode=search&from=budi&since=2026-12-01&unread_only=true&limit=5', '?mode=message&uid=42&folder=Archive', '?chatId=ignored']) {
+        const r = await req('GET', base + q);
+        assert.strictEqual(r.status, 409, q + ' ' + r.raw);
+        assert.deepStrictEqual([r.body.code, r.body.error], ['not_connected', `email connection ${email} is not connected (status: disconnected); reconnect it in Automations > Connections`]);
+      }
+    } finally {
+      sdb.prepare('DELETE FROM automation_connections WHERE id=?').run(email);
     }
   });
 
@@ -34839,7 +35196,13 @@ async function run() {
           assert.strictEqual(await stoaErr(tokB, 'connection_messages_read', { connection_id: fedSlack, permalink: link }), 'agent_scope_denied', 'agent B is not in the target room');
           assert.strictEqual(await stoaErr(tokA, 'connection_messages_read', { connection_id: 99999999, permalink: link }), 'agent_scope_denied', 'unknown id answers like a foreign one');
           assert.match(await stoaErr(tokA, 'connection_messages_read', { connection_id: fedSlack, permalink: 'https://x.slack.com/archives/C0123ABC/p12' }), /invalid Slack permalink/);
-          assert.match(await stoaErr(tokA, 'connection_messages_read', { connection_id: fedEmail, permalink: link }), /email connector; this reads Slack connectors only/);
+          assert.match(await stoaErr(tokA, 'connection_messages_read', { connection_id: fedEmail, permalink: link }), /^permalink is not used with an email connector \(email fields: folder, uid, from, subject, since, before, unread_only, mode, limit\)$/);
+          assert.match(await stoaErr(tokA, 'connection_messages_read', { connection_id: fedSlack, permalink: link, unread_only: true }), /^unread_only is not used with a slack connector/);
+          assert.match(await stoaErr(tokA, 'connection_messages_read', { connection_id: fedEmail, mode: 'history' }), /mode must be one of list, search, message for an email connector/);
+          assert.match(await stoaErr(tokA, 'connection_messages_read', { connection_id: fedEmail, mode: 'message' }), /uid .* is required for mode message/);
+          assert.match(await stoaErr(tokA, 'connection_messages_read', { connection_id: fedEmail, mode: 'search', since: '2026-02-30' }), /since must be a date YYYY-MM-DD/);
+          assert.match(await stoaErr(tokA, 'connection_messages_read', { connection_id: fedEmail, mode: 'search', from: 'budi', unread_only: true }), /^email connection \d+ is not connected \(status: disconnected\)/);
+          assert.strictEqual(await stoaErr(tokB, 'connection_messages_read', { connection_id: fedEmail, mode: 'list' }), 'agent_scope_denied', 'email reads use the same connection scope');
           assert.match(await stoaErr(tokA, 'connection_messages_read', { connection_id: fedSlack, permalink: link }), /is not connected \(status: disconnected\)/);
         } finally {
           mDb.prepare(`DELETE FROM automations WHERE id IN (${feeds.join(',')})`).run();

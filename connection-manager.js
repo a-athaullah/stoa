@@ -651,27 +651,13 @@ class ConnectionManager extends EventEmitter {
       throw new Error('user and password required');
     }
 
-    // Validate host to prevent SSRF (string pattern + DNS resolve)
-    const host = (meta.host || '').trim();
-    if (!host || /^(localhost|127\.|10\.|172\.(1[6-9]|2\d|3[01])\.|192\.168\.|0\.|::1|\[::1\]|0\.0\.0\.0)/i.test(host)) {
-      updateStatus(conn.id, 'error', 'Invalid or private host', meta);
-      throw new Error('Invalid or private host');
-    }
-    // Resolve DNS and reject private IPs (residual TOCTOU between resolve and connect, but imapflow does not support pinning resolved IP)
-    const dns = require('dns');
-    const { promisify } = require('util');
-    const dnsLookup = promisify(dns.lookup);
-    try {
-      const resolved = await dnsLookup(host, { all: true });
-      const hasPrivate = resolved.some(r => /^(127\.|10\.|172\.(1[6-9]|2\d|3[01])\.|192\.168\.|0\.|::1|fe80:)/i.test(r.address));
-      if (hasPrivate) {
-        updateStatus(conn.id, 'error', 'Host resolves to private/loopback IP', meta);
-        throw new Error('Host resolves to private/loopback IP');
-      }
-    } catch (e) {
-      if (e.message.includes('private') || e.message.includes('loopback')) throw e;
-      updateStatus(conn.id, 'error', 'Cannot resolve host: ' + e.message, meta);
-      throw new Error('Cannot resolve host: ' + e.message);
+    // SSRF guard shared with test-email and inbox reads (lib/mail-host-guard.js). The poller keeps
+    // connecting by name: its reconnects outlive one DNS answer, unlike a single read session.
+    const { resolvePublicMailHost } = require('./lib/mail-host-guard');
+    const target = await resolvePublicMailHost(meta.host);
+    if (target.error) {
+      updateStatus(conn.id, 'error', target.error, meta);
+      throw new Error(target.error);
     }
 
     const existing = this._conns.get(conn.id);

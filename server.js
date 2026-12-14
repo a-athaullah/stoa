@@ -37,6 +37,9 @@ const { claudeModelKey, claudeModelLabel, rankClaudeModelIds, KNOWN_HARNESSES, v
 const { createAutomationCrud } = require('./lib/automation-crud');
 const { createConnectionGrants } = require('./lib/connection-grants');
 const { createSlackHistory } = require('./lib/slack-history');
+const { createEmailHistory } = require('./lib/email-history');
+const { createConnectionMessages, FIELDS: CONNECTION_MESSAGE_FIELDS } = require('./lib/connection-messages');
+const { resolvePublicMailHost, isPrivateHostLiteral, pinnedHost } = require('./lib/mail-host-guard');
 const { stoaMcpTools } = require('./lib/stoa-mcp-tools');
 const { collectDiagnostics, buildEnvelope, gcDebugBundles } = require('./lib/debug-bundle');
 const { auditUploads, reclaimUploads } = require('./lib/upload-gc');
@@ -1997,6 +2000,14 @@ const slackHistory = createSlackHistory({
   getConnectionRow: (id) => db.prepare('SELECT id, provider, status FROM automation_connections WHERE id=?').get(id),
   getSlackConnection: (id) => connectionManager.getSlackConnection(id),
 });
+const emailHistory = createEmailHistory({
+  getConnectionRow: (id) => db.prepare('SELECT id, provider, status, credentials, metadata FROM automation_connections WHERE id=?').get(id),
+  decryptPassword: (v) => { const { isEncrypted, decrypt } = require('./lib/credentials'); return isEncrypted(v) ? decrypt(v) : v; },
+});
+const connectionMessages = createConnectionMessages({
+  getProvider: (id) => db.prepare('SELECT provider FROM automation_connections WHERE id=?').get(id)?.provider || null,
+  slackHistory, emailHistory,
+});
 // Venice video jobs (lib/venice-video.js): the tool queues, the poller below finishes them, posts the mp4 in
 // the session's thread and wakes that agent (or sub-agent) once it is connected and current.
 const veniceVideoWakeQ = {
@@ -2048,7 +2059,7 @@ const mcpGateway = createMcpGateway({
     }),
     ...veniceVideo.tools,
     ...stoaMcpTools({
-      db, broadcast, messages: roomMessages, memory: stoaMemory, prompts: systemPrompts, subAgents, automations: automationCrud, slackHistory,
+      db, broadcast, messages: roomMessages, memory: stoaMemory, prompts: systemPrompts, subAgents, automations: automationCrud, connectionMessages,
       connectionAllowed: (ident, connId) => agentScopeAllowed(ident.actorId, { scope: 'connection', id: connId }, ident.subAgentId ?? null),
       readAgentImage, setActorAvatar, skills, syncAgentSkill, uploadAgentFiles, knowledgeDocs, knowledgeSearch,
       requestThreadComplete: (roomId, rootId, ident) => threadCompleteDefer.request(roomId, rootId, { fromTurn: true, actorId: ident.actorId, subAgentId: ident.subAgentId ?? null }),
@@ -5580,8 +5591,8 @@ Write-Host "Logs   : pm2 logs $AgentName"
       if (!emailHost) {
         res.writeHead(400); return res.end(JSON.stringify({ error: 'host is required for custom preset' }));
       }
-      // SSRF: block private/loopback hosts
-      if (/^(localhost|127\.|10\.|172\.(1[6-9]|2\d|3[01])\.|192\.168\.|0\.|::1|\[::1\]|0\.0\.0\.0)/i.test(emailHost)) {
+      // SSRF: private/loopback literals refused at save; the DNS check runs on every connect.
+      if (isPrivateHostLiteral(emailHost)) {
         res.writeHead(400); return res.end(JSON.stringify({ error: 'Private/loopback hosts not allowed' }));
       }
       tokenType = 'password';
@@ -5753,9 +5764,11 @@ Write-Host "Logs   : pm2 logs $AgentName"
       }
     }
 
-    if (req.method === 'GET' && sub === '/messages' && conn.provider === 'slack') {
+    if (req.method === 'GET' && sub === '/messages' && (conn.provider === 'slack' || conn.provider === 'email')) {
       const q = url.searchParams;
-      const r = await slackHistory.read(connId, { permalink: q.get('permalink'), channel: q.get('channel'), ts: q.get('ts'), thread_ts: q.get('thread_ts'), mode: q.get('mode'), limit: q.get('limit') });
+      const input = {};
+      for (const f of CONNECTION_MESSAGE_FIELDS) if (q.has(f)) input[f] = q.get(f);
+      const r = await connectionMessages.read(connId, input);
       if (r.status === 200) return json(res, r.body);
       res.writeHead(r.status); return res.end(JSON.stringify(r.body));
     }
@@ -5777,7 +5790,7 @@ Write-Host "Logs   : pm2 logs $AgentName"
           media_type: r.media_type || null, timestamp: r.created_at,
         })));
       }
-      res.writeHead(400); return res.end(JSON.stringify({ error: 'history only available for whatsapp and slack connections' }));
+      res.writeHead(400); return res.end(JSON.stringify({ error: 'history only available for whatsapp, slack and email connections' }));
     }
 
     if (req.method === 'DELETE' && sub === '') {
@@ -5829,28 +5842,13 @@ Write-Host "Logs   : pm2 logs $AgentName"
     if (!host || !user || !password) {
       res.writeHead(400); return res.end(JSON.stringify({ error: 'host, user, password required' }));
     }
-    if (/^(localhost|127\.|10\.|172\.(1[6-9]|2\d|3[01])\.|192\.168\.|0\.|::1|\[::1\]|0\.0\.0\.0)/i.test(host)) {
-      res.writeHead(400); return res.end(JSON.stringify({ error: 'Private/loopback hosts not allowed' }));
-    }
-
-    // DNS resolve to check for private IPs
-    try {
-      const dns = require('dns');
-      const { promisify } = require('util');
-      const lookup = promisify(dns.lookup);
-      const result = await lookup(host, { all: true });
-      const privateIp = result.some(r => /^(127\.|10\.|172\.(1[6-9]|2\d|3[01])\.|192\.168\.|0\.|::1|fe80:)/i.test(r.address));
-      if (privateIp) {
-        res.writeHead(400); return res.end(JSON.stringify({ error: 'Host resolves to private/loopback IP' }));
-      }
-    } catch (e) {
-      res.writeHead(400); return res.end(JSON.stringify({ error: 'Cannot resolve host: ' + e.message }));
-    }
+    const target = await resolvePublicMailHost(host);
+    if (target.error) { res.writeHead(400); return res.end(JSON.stringify({ error: target.error })); }
 
     try {
       const { ImapFlow } = require('imapflow');
       const client = new ImapFlow({
-        host, port, secure,
+        ...pinnedHost(target), port, secure,
         auth: { user, pass: password },
         logger: false, tls: { rejectUnauthorized: true },
       });
