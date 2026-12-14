@@ -9,6 +9,10 @@ function relativeTime(ts) {
   return Math.floor(diff / 86400) + 'd';
 }
 
+function isImeComposing(e) {
+  return e.isComposing || e.keyCode === 229;
+}
+
 function escHtml(s) {
   return String(s)
     .replace(/&/g,'&amp;')

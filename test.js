@@ -22203,6 +22203,116 @@ async function run() {
     assert.strictEqual(atlas8()[0], 'Atlas Six', 'an older /api/actors response landing last does not undo a newer one');
   });
 
+  await test('composer IME — Enter/Arrow/Tab/Escape while composing (isComposing or keyCode 229) never send, pick a mention/skill, close, or stop generation; plain keys still work', () => {
+    const vm = require('vm');
+    const fs = require('fs');
+    const handlerSrc = (file, anchor) => {
+      const src = fs.readFileSync(path.join(__dirname, file), 'utf8');
+      const start = src.indexOf(anchor);
+      assert.ok(start >= 0, `${file}: keydown handler anchor not found`);
+      const open = src.indexOf('{', start + anchor.length - 1);
+      let depth = 0;
+      for (let i = open; i < src.length; i++) {
+        if (src[i] === '{') depth++;
+        else if (src[i] === '}' && --depth === 0) return '(e => ' + src.slice(open, i + 1) + ')';
+      }
+      throw new Error(`${file}: unbalanced keydown handler`);
+    };
+    const utils = fs.readFileSync(path.join(__dirname, 'public/js/composer/utils.js'), 'utf8');
+    const helper = utils.slice(utils.indexOf('function isImeComposing('), utils.indexOf('function escHtml('));
+    const calls = [];
+    const toggle = on => ({ classList: { contains: c => c === 'active' && on } });
+    const popup = open => ({
+      style: { display: open ? 'block' : 'none' },
+      querySelector: () => ({ querySelector: () => ({ textContent: 'Kenji' }) }),
+    });
+    const ctx = {
+      calls,
+      window: { getSelection: () => ({ rangeCount: 0, anchorNode: null }) },
+      findAncestorTag: () => null,
+      sendMessage: () => calls.push('send'),
+      sendThreadMessage: () => calls.push('send-thread'),
+      applyMention: n => calls.push('mention:' + n),
+      applyActiveMention: () => calls.push('mention'),
+      applyActiveSkill: () => calls.push('skill'),
+      skillPopupNavigate: d => calls.push('skill-nav:' + d),
+      mentionPopupNavigate: d => calls.push('mention-nav:' + d),
+      hideSkillPopup: () => calls.push('hide-skill'),
+      hideMentionPopup: () => calls.push('hide-mention'),
+      applyFormat: f => calls.push('format:' + f),
+      stopThreadGeneration: () => calls.push('stop'),
+      closeThread: () => calls.push('close'),
+      threadProcessingMessages: new Set(),
+      skillInputId: null, mentionInputId: 'thread-msg-input', mentionPopupIdx: 0, skillPopupIdx: -1,
+      isSkillPopupOpen: () => false,
+    };
+    vm.createContext(ctx);
+    vm.runInContext(helper, ctx);
+    let mainMentionOpen = false;
+    let threadMentionOpen = false;
+    ctx.isMentionPopupOpen = () => threadMentionOpen;
+    ctx.document = {
+      getElementById: id => ({
+        'skill-popup': popup(false),
+        'mention-popup': popup(mainMentionOpen),
+        'enter-send-toggle': toggle(true),
+        'thread-enter-send-toggle': toggle(true),
+      })[id] || null,
+    };
+    const mainKeydown = vm.runInContext(handlerSrc('public/js/init/main.js', "input.addEventListener('keydown', e => {"), ctx);
+    const threadKeydown = vm.runInContext(handlerSrc('public/js/chat/thread.js', "inputEl.addEventListener('keydown', e => {"), ctx);
+    const press = (handler, init) => {
+      calls.length = 0;
+      const e = { key: 'Enter', keyCode: 13, isComposing: false, shiftKey: false, ctrlKey: false, metaKey: false, prevented: false, ...init };
+      e.preventDefault = () => { e.prevented = true; };
+      handler(e);
+      return { calls: [...calls], prevented: e.prevented };
+    };
+    const idle = { calls: [], prevented: false };
+
+    for (const [name, handler, sent] of [['main', mainKeydown, 'send'], ['thread', threadKeydown, 'send-thread']]) {
+      assert.deepStrictEqual(press(handler, { isComposing: true }), idle, `${name}: Enter confirming an IME candidate (isComposing) does not send`);
+      assert.deepStrictEqual(press(handler, { keyCode: 229 }), idle, `${name}: Safari's confirm Enter (keyCode 229, isComposing false) does not send`);
+      assert.deepStrictEqual(press(handler, {}), { calls: [sent], prevented: true }, `${name}: plain Enter still sends`);
+      assert.deepStrictEqual(press(handler, { shiftKey: true }), idle, `${name}: Shift+Enter stays a newline`);
+    }
+
+    mainMentionOpen = true;
+    threadMentionOpen = true;
+    ctx.mentionPopupIdx = 0;
+    for (const [name, handler, pick] of [['main', mainKeydown, 'mention:Kenji'], ['thread', threadKeydown, 'mention']]) {
+      for (const key of ['Enter', 'Tab', 'ArrowDown', 'Escape']) {
+        assert.deepStrictEqual(press(handler, { key, isComposing: true, keyCode: 229 }), idle, `${name}: ${key} while composing leaves the mention popup alone`);
+        assert.deepStrictEqual(press(handler, { key, keyCode: 229 }), idle, `${name}: ${key} with keyCode 229 leaves the mention popup alone`);
+      }
+      assert.deepStrictEqual(press(handler, {}), { calls: [pick], prevented: true }, `${name}: plain Enter on an open mention popup applies the mention`);
+    }
+    threadMentionOpen = false;
+    assert.deepStrictEqual(press(threadKeydown, { key: 'Escape', isComposing: true }), idle, 'thread: Escape cancelling a composition does not close the thread');
+    assert.deepStrictEqual(press(threadKeydown, { key: 'Escape', keyCode: 27 }), { calls: ['close'], prevented: false }, 'thread: plain Escape still closes the thread');
+
+    Object.assign(ctx, {
+      wsEditMode: false, wsEditDirty: false, wsExpanded: false, currentRoomId: 5,
+      processingMessages: new Set(),
+      stopGeneration: () => calls.push('stop'),
+      closeRoomSearch: () => calls.push('close-search'),
+      toggleRoomSearch: () => calls.push('search'),
+    });
+    ctx.document.querySelector = () => null;
+    const baseGetById = ctx.document.getElementById;
+    ctx.document.getElementById = id => id === 'room-search-bar' ? { classList: { contains: () => false } } : baseGetById(id);
+    const globalKeydown = vm.runInContext(handlerSrc('public/js/init/main.js', "document.addEventListener('keydown', e => {"), ctx);
+    for (const processing of [false, true]) {
+      ctx.processingMessages = new Set(processing ? [42] : []);
+      const what = processing ? 'stops nothing while an agent is processing' : 'leaves the skill popup open';
+      assert.deepStrictEqual(press(globalKeydown, { key: 'Escape', isComposing: true }), idle, `global: Escape cancelling a composition (isComposing) ${what}`);
+      assert.deepStrictEqual(press(globalKeydown, { key: 'Escape', keyCode: 229 }), idle, `global: Escape with keyCode 229 ${what}`);
+    }
+    assert.deepStrictEqual(press(globalKeydown, { key: 'Escape', keyCode: 27 }), { calls: ['stop'], prevented: false }, 'global: plain Escape still stops generation while processing');
+    ctx.processingMessages = new Set();
+    assert.deepStrictEqual(press(globalKeydown, { key: 'Escape', keyCode: 27 }), { calls: ['hide-skill'], prevented: false }, 'global: plain Escape still hides the skill popup when idle');
+  });
+
   await test('image lightbox — Esc closes it before any other Esc handler (no stop-generation), the capture listener lives only while open', () => {
     const vm = require('vm');
     const fs = require('fs');

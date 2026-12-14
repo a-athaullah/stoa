@@ -80,6 +80,7 @@ async function init() {
   const input = document.getElementById('msg-input');
   input.addEventListener('input', onComposerInput);
   input.addEventListener('keydown', e => {
+    if (isImeComposing(e)) return;
     const popup = document.getElementById('skill-popup');
     const popupOpen = popup.style.display !== 'none';
     const mPopup = document.getElementById('mention-popup');
@@ -509,6 +510,7 @@ async function init() {
       toggleRoomSearch();
     }
     if (e.key === 'Escape') {
+      if (isImeComposing(e)) return;
       if (wsExpanded) { wsToggleExpand(); return; }
       if (wsEditMode && !wsEditDirty) { wsExitEditMode(true); return; }
       const scrim = document.querySelector('.ws-scrim');
