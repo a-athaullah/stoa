@@ -35,6 +35,7 @@ const { createPm2Repair, resolvePm2, repairBlocker, envRepairBlock, isLocalMachi
 const { cleanReason: cleanEnvReason } = require('./lib/env-canary');
 const { claudeModelKey, claudeModelLabel, rankClaudeModelIds, KNOWN_HARNESSES, validateHarnessStatus, sanitizeUpdateError } = require('./harness-session');
 const { createAutomationCrud } = require('./lib/automation-crud');
+const { createConnectionGrants } = require('./lib/connection-grants');
 const { createSlackHistory } = require('./lib/slack-history');
 const { stoaMcpTools } = require('./lib/stoa-mcp-tools');
 const { collectDiagnostics, buildEnvelope, gcDebugBundles } = require('./lib/debug-bundle');
@@ -1981,13 +1982,17 @@ const skills = createSkills({ db, blobsDir: SKILL_BLOBS_DIR, onChange: () => bro
 const skillsHttp = createSkillsHttp({ skills, json });
 const subAgents = createSubAgents({
   db, broadcast, getHarnessModels, saveAvatarFile, deleteAvatarFile, resolveThread, platformCheck: subAgentPlatformCheck,
-  onDeleted: (id) => mcpGateway.forgetSubAgent(id),
+  onDeleted: (id) => { mcpGateway.forgetSubAgent(id); connectionGrants.dropSubAgent(id); },
   isAgentOnline: (actorId) => agentClients.get(actorId)?.readyState === 1,
   runSubAgent: (roomId, ai, task, threadId) => {
     triggerAiResponse(roomId, ai, task, null, [], null, threadId).catch(e => console.error('[sub-agent-trigger] error:', e.message));
   },
 });
-const automationCrud = createAutomationCrud({ db, validateConditions, postNotice: postAutomationChangeNotice });
+const connectionGrants = createConnectionGrants({ db, notify: (data) => broadcastGlobal(data) });
+const automationCrud = createAutomationCrud({
+  db, validateConditions, postNotice: postAutomationChangeNotice,
+  readableConnections: (actorId, subAgentId) => connectionGrants.readableIds(actorId, subAgentId),
+});
 const slackHistory = createSlackHistory({
   getConnectionRow: (id) => db.prepare('SELECT id, provider, status FROM automation_connections WHERE id=?').get(id),
   getSlackConnection: (id) => connectionManager.getSlackConnection(id),
@@ -2089,9 +2094,7 @@ function agentScopeAllowed(agentId, route, subAgentId = null) {
     case 'room': return roomAccess.canReach(route.id, { actorId: agentId }, { includeArchived: !route.read });
     case 'sub-agent':
       return !!db.prepare('SELECT 1 FROM sub_agents WHERE id=? AND parent_actor_id=?').get(route.id, agentId);
-    case 'connection':
-      return !!db.prepare(`SELECT 1 FROM automations a JOIN room_participants rp ON rp.room_id=a.target_room_id
-        WHERE a.connection_id=? AND rp.actor_id=? LIMIT 1`).get(route.id, agentId);
+    case 'connection': return connectionGrants.allowed(agentId, null, route.id);
     case 'automation':
       return !!db.prepare(`SELECT 1 FROM automations a JOIN room_participants rp ON rp.room_id=a.target_room_id
         WHERE a.id=? AND rp.actor_id=? LIMIT 1`).get(route.id, agentId);
@@ -2107,11 +2110,7 @@ function subAgentScopeAllowed(agentId, subAgentId, route) {
     case 'any': return true;
     case 'room': return roomAccess.canReach(route.id, { actorId: agentId, subAgentId }, { includeArchived: !route.read });
     case 'sub-agent': return route.id === subAgentId;
-    case 'connection':
-      return !!db.prepare(`SELECT 1 FROM automations a
-        JOIN room_participants rp ON rp.room_id=a.target_room_id AND rp.actor_id=?
-        JOIN room_sub_agents rsa ON rsa.room_id=a.target_room_id AND rsa.sub_agent_id=?
-        WHERE a.connection_id=? LIMIT 1`).get(agentId, subAgentId, route.id);
+    case 'connection': return connectionGrants.allowed(agentId, subAgentId, route.id);
     default: return false;
   }
 }
@@ -4732,6 +4731,7 @@ const server = http.createServer(async (req, res) => {
       db.prepare('DELETE FROM invite_suggestions WHERE suggested_actor_id=?').run(id);
       db.prepare('DELETE FROM invite_suggestions WHERE suggested_by_participant_id IN (SELECT id FROM room_participants WHERE actor_id=?)').run(id);
       db.prepare('DELETE FROM room_participants WHERE actor_id=?').run(id);
+      connectionGrants.dropActor(id);
       const release = mcpGateway.dropActor(id);
       db.prepare('DELETE FROM actors WHERE id=?').run(id);
       return release;
@@ -5534,7 +5534,7 @@ Write-Host "Logs   : pm2 logs $AgentName"
 
   // ── Automation: Connections CRUD ──────────────────────────────────────────
   if (req.method === 'GET' && url.pathname === '/api/automations/connections') {
-    if (req._scopedAgentId) return json(res, automationCrud.connections().body);
+    if (req._scopedAgentId) return json(res, automationCrud.connections({ actorId: req._scopedAgentId, subAgentId: req._scopedSubAgentId ?? null }).body);
     const rows = db.prepare('SELECT id,name,provider,token_type,credentials,metadata,status,error_msg,created_at FROM automation_connections ORDER BY id ASC').all();
     return json(res, rows.map(r => {
       let meta = {}; try { meta = JSON.parse(r.metadata || '{}'); } catch {}
@@ -5637,6 +5637,25 @@ Write-Host "Logs   : pm2 logs $AgentName"
   if (connMatch) {
     const connId = Number(connMatch[1]);
     const sub = connMatch[2] || '';
+    // Read grants (task #53, lib/connection-grants.js): owner only, checked before the connector lookup
+    // (an agent learns nothing about which ids exist). The route is absent from lib/agent-scope.js; this
+    // check also holds with STOA_AGENT_SCOPE enforcement switched off.
+    if (sub === '/grants') {
+      if (!req._authUser) return json(res, { error: 'agent_scope_denied' }, 403);
+      if (req.method === 'GET') { const r = connectionGrants.list(connId); return json(res, r.body, r.status); }
+      if (req.method === 'POST' || req.method === 'DELETE') {
+        // DELETE may carry the target in the query string instead (some clients drop a DELETE body).
+        const q = url.searchParams;
+        const body = parseJsonBody(await readBody(req))
+          ?? (req.method === 'DELETE' && q.has('actor_id')
+            ? { actor_id: Number(q.get('actor_id')), ...(q.has('sub_agent_id') ? { sub_agent_id: Number(q.get('sub_agent_id')) } : {}) }
+            : null);
+        const r = req.method === 'POST' ? connectionGrants.grant(connId, body) : connectionGrants.revoke(connId, body);
+        return json(res, r.body, r.status);
+      }
+      return json(res, { error: 'Method not allowed' }, 405);
+    }
+
     const conn = db.prepare('SELECT * FROM automation_connections WHERE id=?').get(connId);
     if (!conn) { res.writeHead(404); return res.end(JSON.stringify({ error: 'Not found' })); }
 
@@ -5765,8 +5784,11 @@ Write-Host "Logs   : pm2 logs $AgentName"
       if (connectionManager.isRunning(connId)) {
         res.writeHead(409); return res.end(JSON.stringify({ error: 'Disconnect first' }));
       }
-      db.prepare('DELETE FROM email_message_ids WHERE connection_id=?').run(connId);
-      db.prepare('DELETE FROM automation_connections WHERE id=?').run(connId);
+      db.transaction(() => {
+        db.prepare('DELETE FROM email_message_ids WHERE connection_id=?').run(connId);
+        connectionGrants.dropConnection(connId);
+        db.prepare('DELETE FROM automation_connections WHERE id=?').run(connId);
+      })();
       return json(res, { ok: true });
     }
     res.writeHead(405); return res.end(JSON.stringify({ error: 'Method not allowed' }));
