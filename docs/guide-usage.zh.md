@@ -1131,13 +1131,22 @@ POST /api/rooms/{roomId}/email-reply
 
 具有工具访问权限的代理可以通过 WebSocket 消息直接与活跃连接交互：
 
-- **`connector_list`** — 列出所有运行中的连接。响应：包含 `connectors` 数组（id、provider、name、status）的 `connector_list_result`
+- **`connector_list`** — 列出所有运行中的连接。响应：包含 `connectors` 数组（id、provider、name、status、**readable**）的 `connector_list_result`
 - **`connector_send`** — 通过连接器向对话发送消息。字段：`connector_id`、`chat_id`、`text`。响应：包含 `ok`（布尔值）和失败时 `error` 的 `connector_send_result`。WhatsApp 的 `chat_id` 必须为 JID 格式（例如：`628xxx@s.whatsapp.net`）
-- **`connector_read`** — 读取对话历史。字段：`connector_id`、`chat_id`、`limit`（最大 200，默认 50）。响应：包含 `ok` 和 `messages` 数组（sender、text、direction、timestamp）的 `connector_read_result`
+- **`connector_read`** — 读取对话历史。需要连接器读取访问权限（见下文）。字段：`connector_id`、`chat_id`、`limit`（最大 200，默认 50）。响应：包含 `ok` 和 `messages` 数组（sender、text、direction、timestamp）的 `connector_read_result`
+
+#### 连接器读取访问权限
+
+代理只能读取有权访问的连接器的历史记录（`connector_read` 和 REST 端点）。访问权限通过以下两种方式之一授予：
+
+- **所有者授权** — 所有者明确授予代理对该连接器的访问权限。适用于任何房间。
+- **自动化规则** — 该连接器有以代理所在房间为目标的自动化规则。
+
+**子代理**需要自己的授权 — 对父代理的授权不会传递给子代理。只有所有者（人工会话）才能授予或撤销访问权限。`connector_list` 中的 `readable: true` 表示调用代理对该连接器有访问权限。
 
 ### 消息历史 REST API
 
-代理可通过统一的 REST 端点使用 `curl` 读取连接器历史：
+代理可通过统一的 REST 端点使用 `curl` 读取连接器历史。适用相同的访问规则 — 调用代理必须拥有连接器读取访问权限（所有者授权或代理房间的自动化规则）：
 
 ```
 GET /api/automations/connections/:id/messages

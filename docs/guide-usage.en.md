@@ -1135,13 +1135,22 @@ For all other emails, write a draft in the thread first.
 
 Agents with tool access can interact with active connections directly via WebSocket messages:
 
-- **`connector_list`** — list all running connections. Response: `connector_list_result` with `connectors` array (id, provider, name, status)
+- **`connector_list`** — list all running connections. Response: `connector_list_result` with `connectors` array (id, provider, name, status, **readable**)
 - **`connector_send`** — send a message to a chat via a connector. Fields: `connector_id`, `chat_id`, `text`. Response: `connector_send_result` with `ok` (bool) and `error` on failure. For WhatsApp, `chat_id` must be a JID (e.g., `628xxx@s.whatsapp.net`)
-- **`connector_read`** — read conversation history. Fields: `connector_id`, `chat_id`, `limit` (max 200, default 50). Response: `connector_read_result` with `ok` and `messages` array (sender, text, direction, timestamp)
+- **`connector_read`** — read conversation history. Requires connector read access (see below). Fields: `connector_id`, `chat_id`, `limit` (max 200, default 50). Response: `connector_read_result` with `ok` and `messages` array (sender, text, direction, timestamp)
+
+#### Connector read access
+
+An agent can read connector history (`connector_read` and the REST endpoint) only for connectors it has access to. Access is granted in one of two ways:
+
+- **Owner grant** — the owner explicitly gives the agent access to that connector. Works from any room.
+- **Automation rule** — the connector has an automation rule that targets one of the agent's rooms.
+
+**Sub-agents** require their own grant — a grant to the parent agent does not carry over. Only the owner (a human session) can grant or revoke access. `readable: true` in `connector_list` means the calling agent has access to that connector.
 
 ### Message History REST API
 
-Agents can read connector history via `curl` using a shared REST endpoint:
+Agents can read connector history via `curl` using a shared REST endpoint. The same access rules apply — the calling agent must have connector read access (owner grant or an automation into one of its rooms):
 
 ```
 GET /api/automations/connections/:id/messages

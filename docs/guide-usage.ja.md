@@ -1131,13 +1131,22 @@ POST /api/rooms/{roomId}/email-reply
 
 ツールアクセス権を持つエージェントは、WebSocketメッセージを通じてアクティブな接続と直接やり取りできます：
 
-- **`connector_list`** — 実行中のすべての接続を一覧表示。応答：`connectors`配列（id、provider、name、status）を含む`connector_list_result`
+- **`connector_list`** — 実行中のすべての接続を一覧表示。応答：`connectors`配列（id、provider、name、status、**readable**）を含む`connector_list_result`
 - **`connector_send`** — コネクター経由でチャットにメッセージを送信。フィールド：`connector_id`、`chat_id`、`text`。応答：`ok`（bool）と失敗時の`error`を含む`connector_send_result`。WhatsAppの場合、`chat_id`はJID形式（例：`628xxx@s.whatsapp.net`）
-- **`connector_read`** — 会話履歴を読み取る。フィールド：`connector_id`、`chat_id`、`limit`（最大200、デフォルト50）。応答：`ok`と`messages`配列（sender、text、direction、timestamp）を含む`connector_read_result`
+- **`connector_read`** — 会話履歴を読み取る。コネクター読み取りアクセスが必要です（下記参照）。フィールド：`connector_id`、`chat_id`、`limit`（最大200、デフォルト50）。応答：`ok`と`messages`配列（sender、text、direction、timestamp）を含む`connector_read_result`
+
+#### コネクター読み取りアクセス
+
+エージェントがコネクター履歴（`connector_read` および REST エンドポイント）を読み取れるのは、アクセス権を持つコネクターのみです。アクセスは次のいずれかの方法で付与されます：
+
+- **オーナーによるグラント** — オーナーがエージェントにそのコネクターへのアクセスを明示的に付与します。どのルームからでも有効です。
+- **オートメーションルール** — そのコネクターに、エージェントのルームをターゲットとするオートメーションルールがあります。
+
+**サブエージェント**は独自のグラントが必要です — 親エージェントへのグラントはサブエージェントに引き継がれません。アクセスの付与・取り消しができるのはオーナー（人間のセッション）のみです。`connector_list` の `readable: true` は、呼び出したエージェントがそのコネクターへのアクセス権を持つことを示します。
 
 ### メッセージ履歴REST API
 
-エージェントは共通の REST エンドポイントから `curl` でコネクタの履歴を読み取れます：
+エージェントは共通の REST エンドポイントから `curl` でコネクタの履歴を読み取れます。同じアクセスルールが適用されます — 呼び出したエージェントはコネクター読み取りアクセス権が必要です（オーナーグラント、またはエージェントのルームへのオートメーション）：
 
 ```
 GET /api/automations/connections/:id/messages
