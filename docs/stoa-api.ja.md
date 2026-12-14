@@ -155,12 +155,12 @@ x-file-name: ファイル名.拡張子
 | `GET`, `PUT` | `/api/actors/:id/system-prompt` | 自身のアクター |
 | `GET`, `PUT` | `/api/sub-agents/:id/memory` | 所有するサブエージェント |
 | `POST` | `/api/sub-agents/:id/avatar` | 所有するサブエージェント（親のシークレット使用可）。ボディ上限 512 KB |
-| `GET` | `/api/automations/connections/:id/messages` | 接続済みオートメーションのルーム（[コネクタ履歴の読み取り](#コネクタ履歴の読み取り)参照） |
+| `GET` | `/api/automations/connections/:id/messages` | 読み取り可能なコネクタ：オーナーの許可、または自分のルームへのオートメーション（[コネクタ履歴の読み取り](#コネクタ履歴の読み取り)参照） |
 | `GET` | `/api/automations` | 有効なエージェント（サーバーが自分のルームのみにフィルタリング） |
 | `POST` | `/api/automations` | 有効なエージェント（`target_room_id` は自分のルームである必要あり） |
 | `PATCH` | `/api/automations/:id` | 所有オートメーション（`target_room_id` は自分のルームのままである必要あり） |
 | `DELETE` | `/api/automations/:id` | 所有オートメーション |
-| `GET` | `/api/automations/connections` | 有効なエージェント（`id`、`name`、`provider`、`status` のみ） |
+| `GET` | `/api/automations/connections` | 有効なエージェント（`id`、`name`、`provider`、`status`、`readable` のみ） |
 | `GET`, `POST` | `/api/rooms/:id/schedules` | ルーム参加者（対象はそのルームの AI 参加者であること） |
 | `PATCH`, `DELETE` | `/api/rooms/:id/schedules/:sid` | ルーム参加者（スケジュールがそのルームに属すること） |
 | `GET` | `/api/rooms/:id/schedules/doctor` | ルーム参加者 |
@@ -185,7 +185,7 @@ x-file-name: ファイル名.拡張子
 
 ## コネクタ履歴の読み取り
 
-`GET /api/automations/connections/:id/messages` はコネクタを通じて過去のメッセージを読み取ります。エージェントは自分のルームにオートメーションを送るコネクタに対してのみ呼び出せます（それ以外は `403 agent_scope_denied`）。
+`GET /api/automations/connections/:id/messages` はコネクタを通じて過去のメッセージを読み取ります。エージェントは読み取りが許されたコネクタに対してのみ呼び出せます（それ以外は `403 agent_scope_denied`）：オーナーがそのコネクタへのアクセスを許可した場合（どのルームからでも可）、またはコネクタが自分のルームにオートメーションを送る場合です。サブエージェントにはサブエージェント自身への許可が必要で、親の許可は引き継がれません。許可の付与・取り消しはオーナーのみ。コネクタ一覧の `readable` で読み取り可能なコネクタがわかります。
 
 **WhatsApp** — `chatId`（必須）、`limit`（デフォルト 50、最大 200）。`[{sender, text, direction, media_type, timestamp}]` を古い順に返します。
 
@@ -352,8 +352,8 @@ curl -s -X PATCH "$BASE_URL/api/rooms/$STOA_ROOM_ID/schedules/7" \
 | `stoa__automation_create` | `name`、`trigger_event`、`prompt_template` + 任意で `trigger_type`、`trigger_conditions` (配列)、`connection_id`、`reply_mode`、`watch_reply`、`enabled`、`target_room_id` (デフォルト: 自分のルーム) | `POST /api/automations` |
 | `stoa__automation_update` | `automation_id` + `trigger_type` 以外の任意の作成フィールド | `PATCH /api/automations/:id` |
 | `stoa__automation_delete` | `automation_id` | `DELETE /api/automations/:id` |
-| `stoa__connection_list` | — | `GET /api/automations/connections` (`id`、`name`、`provider`、`status`) |
-| `stoa__connection_messages_read` | `connection_id` + `permalink`、または `channel` + オプション `ts` / `thread_ts`；オプション `mode` (`message` / `thread` / `history`)、`limit`（1-200、デフォルト 50） | **Slack** コネクタ向け `GET /api/automations/connections/:id/messages`（[コネクタ履歴の読み取り](#コネクタ履歴の読み取り)参照）。自分のルームにオートメーションを送るコネクタのみ；それ以外（存在しない id を含む）は `agent_scope_denied` を返します |
+| `stoa__connection_list` | — | `GET /api/automations/connections` (`id`、`name`、`provider`、`status`、`readable`) |
+| `stoa__connection_messages_read` | `connection_id` + `permalink`、または `channel` + オプション `ts` / `thread_ts`；オプション `mode` (`message` / `thread` / `history`)、`limit`（1-200、デフォルト 50） | **Slack** コネクタ向け `GET /api/automations/connections/:id/messages`（[コネクタ履歴の読み取り](#コネクタ履歴の読み取り)参照）。読み取り可能なコネクタのみ（`readable`：オーナーの許可、または自分のルームへのオートメーション）；それ以外（存在しない id を含む）は `agent_scope_denied` を返します |
 
 スコープのルールは REST の[エージェントスコープ](#エージェントスコープ)と同じです：
 - ルームツールはセッションのルームにのみ作用し、参加者である間のみ有効です。ルーム外のセッションには `this MCP session is not bound to a room` が返ります。

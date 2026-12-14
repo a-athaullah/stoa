@@ -107,10 +107,10 @@ Scopes:
 - `room` — agent must be a participant of the room `:id`
 - `self` — `:actorId` in path must equal `x-agent-id`
 - `sub-agent` — sub-agent `:id` must belong to the agent
-- `connection` — connector must feed an automation targeting a room the agent is in
+- `connection` — owner granted the connector to the agent (`connection_grants`), OR it feeds an automation targeting a room the agent is in (`lib/connection-grants.js`, see Connector read grants)
 - `any` — valid agent secret is sufficient
 
-Sub-agent credential (2026-11-01, `lib/sub-agent-credential.js`): a sub-agent session's `STOA_SECRET` is `sa1.<subId>.<hmac>` (HMAC of `SIGNING_KEY`, parent id, sub id, digest of the parent's secret; stateless, stable). The server sends it as `sub_agent_secret` in `agent_trigger`; stoa.js puts it in the child env instead of the parent's secret. `verifyAgentRequest` accepts it (→ `{id: parent, subAgentId}`; sub-agent must still belong to the parent) and `requireAuth` sets `req._scopedSubAgentId`. `subAgentScopeAllowed` in server.js: routes with `subAgent: false` refused (room memory/system-prompt PUT, sub-agent-trigger, all `self`, automations POST/PATCH/DELETE); `room` → `lib/room-access.js canReach` (linked + parent participant; not archived only on `read: true` routes, else `includeArchived`); `sub-agent` → own id only; `connection` → automation targeting a linked room. Proactive message with it posts with `sub_agent_id` forced to the sub-agent. Never accepted on `/mcp`.
+Sub-agent credential (2026-11-01, `lib/sub-agent-credential.js`): a sub-agent session's `STOA_SECRET` is `sa1.<subId>.<hmac>` (HMAC of `SIGNING_KEY`, parent id, sub id, digest of the parent's secret; stateless, stable). The server sends it as `sub_agent_secret` in `agent_trigger`; stoa.js puts it in the child env instead of the parent's secret. `verifyAgentRequest` accepts it (→ `{id: parent, subAgentId}`; sub-agent must still belong to the parent) and `requireAuth` sets `req._scopedSubAgentId`. `subAgentScopeAllowed` in server.js: routes with `subAgent: false` refused (room memory/system-prompt PUT, sub-agent-trigger, all `self`, automations POST/PATCH/DELETE); `room` → `lib/room-access.js canReach` (linked + parent participant; not archived only on `read: true` routes, else `includeArchived`); `sub-agent` → own id only; `connection` → grant to the sub-agent itself (parent's grant not inherited) OR automation targeting a linked room. Proactive message with it posts with `sub_agent_id` forced to the sub-agent. Never accepted on `/mcp`.
 
 Allowed routes (source: `AGENT_ALLOWED_ROUTES` in `lib/agent-scope.js`):
 
@@ -134,7 +134,7 @@ Allowed routes (source: `AGENT_ALLOWED_ROUTES` in `lib/agent-scope.js`):
 | POST | `/api/automations` | any (`target_room_id` must be an agent's room, `connection_id` must exist) |
 | PATCH | `/api/automations/:id` | automation (target automation must target agent's room; new `target_room_id` must also be agent's room) |
 | DELETE | `/api/automations/:id` | automation |
-| GET | `/api/automations/connections` | any (agent gets id/name/provider/status only — no credentials) |
+| GET | `/api/automations/connections` | any (agent gets id/name/provider/status + `readable` for the caller — no credentials) |
 | GET, POST | `/api/rooms/:id/schedules` | room (POST: `target_actor_id` must be an AI participant of the room) |
 | PATCH, DELETE | `/api/rooms/:id/schedules/:sid` | room (schedule must belong to that room, else 404) |
 | GET | `/api/rooms/:id/schedules/doctor` | room |
@@ -768,6 +768,16 @@ Or:
 - Token stays in `connection-manager.js`: `SlackConnection.readApi(method, args)` allows only `conversations.history|replies` + `users.info`, through a separate `readClient` (`rejectRateLimitedCalls`, `retries: 0`, 15 s timeout — the default client would retry a 429 for ~30 min). Errors reduced to the Slack code: `missing_scope` 403 (names channels/groups/im/mpim:history), `not_in_channel` 403, `channel_not_found`/`thread_not_found` 404, `ratelimited` 429 + `retry_after`, auth errors 409, other 502. Logged as code only.
 - Success path needs a real Slack token → excluded from run-tests (see `.claude/CLAUDE.md`); covered by a unit test that drives a real `SlackConnection.readClient` against a mock Slack API (`slackApiUrl`).
 
+#### Connector read grants (task #53, `lib/connection-grants.js`, table `connection_grants`)
+- Who may read a connector (scope `connection`: REST `/connections/:id/messages`, MCP `stoa__connection_messages_read`): a grant row OR the older rule (automation of the connector targets a room of the agent; for a sub-agent: a room linked to it). Agent grant = `sub_agent_id IS NULL`; a sub-agent needs a row with its own `sub_agent_id` (the parent's grant is not inherited, owner decision 2026-12-14). `allowed(actorId, subAgentId, connId)` and `readableIds(actorId, subAgentId)` share the SQL fragments; `agentScopeAllowed` / `subAgentScopeAllowed` call `allowed`.
+- Owner only (session cookie): `GET|POST|DELETE /api/automations/connections/:id/grants`. Absent from `AGENT_ALLOWED_ROUTES` and the handler also refuses without `req._authUser` (403 `agent_scope_denied`, holds with `STOA_AGENT_SCOPE` off). No MCP tool. Unknown connector → 404.
+  - GET → `[{actor_id, actor_name, sub_agent_id, sub_agent_label, granted_at}]`.
+  - POST `{actor_id, sub_agent_id?}` → 200 `{ok, grants}`; idempotent (`INSERT OR IGNORE`, unique `(connection_id, actor_id, IFNULL(sub_agent_id,0))`, first `granted_at` kept). 400: `actor_id` not a positive integer / not an `ai` actor (human, unknown), `sub_agent_id` not a positive integer / not a sub-agent of that actor.
+  - DELETE: same body (or `?actor_id=&sub_agent_id=`), idempotent.
+  - A change broadcasts `connection_grants_changed {connection_id, grants}` via `broadcastGlobal` (owner browsers only); a no-op does not.
+- `connections()` (agent REST list + MCP `stoa__connection_list`) lists every connector with `readable` for the caller (listing stays complete so `automation_create` can pick any connector).
+- Cleanup is explicit (does not rely on `PRAGMA foreign_keys`): connector DELETE (in a transaction with `email_message_ids`), actor DELETE (`dropActor`, inside the delete transaction; covers its sub-agents' rows too), sub-agent delete (`subAgents` `onDeleted` → `dropSubAgent`).
+
 ---
 
 ### Claude Models from the CLI (custom models retired)
@@ -960,6 +970,7 @@ Business logic extracted from REST handlers lives in `lib/*.js` as pure function
 - `lib/system-prompts.js` — room and agent system prompt get/set (also handles notices + broadcast)
 - `lib/sub-agents.js` — sub-agent CRUD + trigger (create links to room atomically; delete broadcasts `sub_agent_unlinked`)
 - `lib/automation-crud.js` — automation CRUD + connection list
+- `lib/connection-grants.js` — connector read access (grants + older automation rule), owner grant routes
 - `lib/slack-history.js` — `stoa__connection_messages_read` + Slack branch of `GET /api/automations/connections/:id/messages`
 - `lib/stoa-mcp-tools.js` — assembles all 51 `stoa__*` tool definitions; also exports `availableTo(ident)` for per-tool visibility filtering
 - `stoa__mcp_catalog` / `stoa__mcp_server_list` / `stoa__mcp_server_add` (main sessions only) — `lib/mcp-api.js` `listServersForAgent(ident)` / `checkServerForAgent(body, actorId)` (precheck) / `addServerForAgent(body, actorId)`, same `newServerFields` + `createServer` core as `POST /api/mcp/servers`. The agent list is its own shape, not `serialize()`: `env_keys` is key names only (no masked tail, no plain `secret:false` value), plus `has_access` from `gateway.allowedServers(ident)`; every server is listed so the agent can pick a free slug. The add result uses the same `agentView`. Add is approval-gated by a seeded override (owner can change it); `createServer(body, { grantAgentId })` forces `default_access 'none'` (ignores `allow_all`) and inserts the `mcp_access` agent grant in the same transaction. Then connection test (`test: {ok, tool_count, error?}`, a failure keeps the server), `keepAlive`, `gateway.toolsChanged()`, ` · config` notice `added MCP server <slug>`. Core 400/409 → tool error. No remove via MCP (Settings only).

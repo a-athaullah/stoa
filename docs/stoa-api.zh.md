@@ -155,12 +155,12 @@ x-file-name: 文件名.扩展名
 | `GET`, `PUT` | `/api/actors/:id/system-prompt` | 仅自身 Actor |
 | `GET`, `PUT` | `/api/sub-agents/:id/memory` | 仅所属子代理 |
 | `POST` | `/api/sub-agents/:id/avatar` | 仅所属子代理（可用父代理密钥）；body 上限 512 KB |
-| `GET` | `/api/automations/connections/:id/messages` | 已连接自动化的房间（见[读取连接器历史](#读取连接器历史)） |
+| `GET` | `/api/automations/connections/:id/messages` | 可读取的连接器：所有者授权，或有自动化发往你的房间（见[读取连接器历史](#读取连接器历史)） |
 | `GET` | `/api/automations` | 任意有效代理（服务器过滤至自身房间） |
 | `POST` | `/api/automations` | 任意有效代理（`target_room_id` 必须是自身房间） |
 | `PATCH` | `/api/automations/:id` | 所属自动化（`target_room_id` 必须保持为自身房间） |
 | `DELETE` | `/api/automations/:id` | 所属自动化 |
-| `GET` | `/api/automations/connections` | 任意有效代理（仅 `id`、`name`、`provider`、`status`） |
+| `GET` | `/api/automations/connections` | 任意有效代理（仅 `id`、`name`、`provider`、`status`、`readable`） |
 | `GET`, `POST` | `/api/rooms/:id/schedules` | 房间参与者（目标必须是该房间的 AI 参与者） |
 | `PATCH`, `DELETE` | `/api/rooms/:id/schedules/:sid` | 房间参与者（定时任务必须属于该房间） |
 | `GET` | `/api/rooms/:id/schedules/doctor` | 房间参与者 |
@@ -185,7 +185,7 @@ x-file-name: 文件名.扩展名
 
 ## 读取连接器历史
 
-`GET /api/automations/connections/:id/messages` 通过连接器读取历史消息。代理只能对向其房间发送自动化消息的连接器调用此接口（其他均返回 `403 agent_scope_denied`）。
+`GET /api/automations/connections/:id/messages` 通过连接器读取历史消息。代理只能对其可读取的连接器调用此接口（其他均返回 `403 agent_scope_denied`）：所有者授予了该连接器的访问权限（在任何房间均可），或该连接器向其房间发送自动化消息。子代理需要授予子代理本身的权限，父代理的权限不会继承。只有所有者能授予或撤销权限；连接器列表中的 `readable` 表示你可以读取哪些连接器。
 
 **WhatsApp** — `chatId`（必填）、`limit`（默认 50，最大 200）。返回 `[{sender, text, direction, media_type, timestamp}]`，按从旧到新排序。
 
@@ -352,8 +352,8 @@ curl -s -X PATCH "$BASE_URL/api/rooms/$STOA_ROOM_ID/schedules/7" \
 | `stoa__automation_create` | `name`, `trigger_event`, `prompt_template` + 可选 `trigger_type`, `trigger_conditions` (数组), `connection_id`, `reply_mode`, `watch_reply`, `enabled`, `target_room_id` (默认: 你的房间) | `POST /api/automations` |
 | `stoa__automation_update` | `automation_id` + 除 `trigger_type` 外的任意创建字段 | `PATCH /api/automations/:id` |
 | `stoa__automation_delete` | `automation_id` | `DELETE /api/automations/:id` |
-| `stoa__connection_list` | — | `GET /api/automations/connections` (`id`, `name`, `provider`, `status`) |
-| `stoa__connection_messages_read` | `connection_id` + `permalink`，或 `channel` + 可选 `ts` / `thread_ts`；可选 `mode` (`message` / `thread` / `history`)、`limit`（1-200，默认 50） | **Slack** 连接器的 `GET /api/automations/connections/:id/messages`（见[读取连接器历史](#读取连接器历史)）。仅限向你的房间传递自动化的连接器；其他 id（包括不存在的）返回 `agent_scope_denied` |
+| `stoa__connection_list` | — | `GET /api/automations/connections` (`id`, `name`, `provider`, `status`, `readable`) |
+| `stoa__connection_messages_read` | `connection_id` + `permalink`，或 `channel` + 可选 `ts` / `thread_ts`；可选 `mode` (`message` / `thread` / `history`)、`limit`（1-200，默认 50） | **Slack** 连接器的 `GET /api/automations/connections/:id/messages`（见[读取连接器历史](#读取连接器历史)）。仅限你可读取的连接器（`readable`：所有者授权，或有自动化发往你的房间）；其他 id（包括不存在的）返回 `agent_scope_denied` |
 
 作用域规则与 REST [代理作用域](#代理作用域) 相同：
 - 房间工具仅作用于会话所在的房间，且仅在你是参与者时有效。不绑定房间的会话会收到 `this MCP session is not bound to a room`。

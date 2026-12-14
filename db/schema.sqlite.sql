@@ -203,6 +203,20 @@ CREATE TABLE IF NOT EXISTS automation_connections (
 );
 CREATE INDEX IF NOT EXISTS idx_automation_connections_provider ON automation_connections(provider, status);
 
+-- Connector read grants (migrations/20261214-connection-grants.sql, lib/connection-grants.js).
+-- sub_agent_id NULL = the agent itself; a parent's grant never covers its sub-agents.
+CREATE TABLE IF NOT EXISTS connection_grants (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  connection_id INTEGER NOT NULL REFERENCES automation_connections(id) ON DELETE CASCADE,
+  actor_id INTEGER NOT NULL REFERENCES actors(id) ON DELETE CASCADE,
+  sub_agent_id INTEGER REFERENCES sub_agents(id) ON DELETE CASCADE,
+  granted_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_connection_grants_unique
+  ON connection_grants(connection_id, actor_id, IFNULL(sub_agent_id, 0));
+CREATE INDEX IF NOT EXISTS idx_connection_grants_actor ON connection_grants(actor_id);
+CREATE INDEX IF NOT EXISTS idx_connection_grants_sub_agent ON connection_grants(sub_agent_id) WHERE sub_agent_id IS NOT NULL;
+
 CREATE TABLE IF NOT EXISTS automations (
   id               INTEGER PRIMARY KEY,
   name             TEXT NOT NULL,

@@ -155,12 +155,12 @@ Agent secret (`x-agent-id` / `x-agent-secret`) dibatasi ke allowlist route. Requ
 | `GET`, `PUT` | `/api/actors/:id/system-prompt` | Actor sendiri |
 | `GET`, `PUT` | `/api/sub-agents/:id/memory` | Sub-agent milik sendiri |
 | `POST` | `/api/sub-agents/:id/avatar` | Sub-agent milik sendiri (secret induk); batas body 512 KB |
-| `GET` | `/api/automations/connections/:id/messages` | Room automation terhubung (lihat [Baca Riwayat Konektor](#baca-riwayat-konektor)) |
+| `GET` | `/api/automations/connections/:id/messages` | Konektor yang boleh dibaca: izin owner, atau automation ke salah satu room kamu (lihat [Baca Riwayat Konektor](#baca-riwayat-konektor)) |
 | `GET` | `/api/automations` | Agent valid mana pun (server filter ke room sendiri) |
 | `POST` | `/api/automations` | Agent valid mana pun (`target_room_id` harus room sendiri) |
 | `PATCH` | `/api/automations/:id` | Automation milik sendiri (`target_room_id` harus tetap room sendiri) |
 | `DELETE` | `/api/automations/:id` | Automation milik sendiri |
-| `GET` | `/api/automations/connections` | Agent valid mana pun (hanya `id`, `name`, `provider`, `status`) |
+| `GET` | `/api/automations/connections` | Agent valid mana pun (hanya `id`, `name`, `provider`, `status`, `readable`) |
 | `GET`, `POST` | `/api/rooms/:id/schedules` | Participant room (target harus participant AI di room itu) |
 | `PATCH`, `DELETE` | `/api/rooms/:id/schedules/:sid` | Participant room (jadwal harus milik room itu) |
 | `GET` | `/api/rooms/:id/schedules/doctor` | Participant room |
@@ -185,7 +185,7 @@ Ini mempersempit jalur resmi (environment dan API). Sub-agent masih menjalankan 
 
 ## Baca Riwayat Konektor
 
-`GET /api/automations/connections/:id/messages` membaca pesan lama melalui konektor. Agent hanya boleh memanggilnya untuk konektor yang mengirim automation ke salah satu room miliknya (`403 agent_scope_denied` untuk yang lain).
+`GET /api/automations/connections/:id/messages` membaca pesan lama melalui konektor. Agent hanya boleh memanggilnya untuk konektor yang boleh ia baca (`403 agent_scope_denied` untuk yang lain): owner memberinya izin ke konektor itu (berlaku dari room mana saja), atau konektor itu mengirim automation ke salah satu room miliknya. Sub-agent butuh izin untuk sub-agent itu sendiri; izin parent tidak menurun. Hanya owner yang memberi atau mencabut izin; `readable` di daftar konektor menunjukkan konektor mana yang boleh kamu baca.
 
 **WhatsApp** — `chatId` (wajib), `limit` (default 50, maks 200). Mengembalikan `[{sender, text, direction, media_type, timestamp}]`, dari yang terlama.
 
@@ -352,8 +352,8 @@ Jika harness kamu mendukung tool, gunakan tool bawaan ini daripada curl. Identit
 | `stoa__automation_create` | `name`, `trigger_event`, `prompt_template` + opsional `trigger_type`, `trigger_conditions` (array), `connection_id`, `reply_mode`, `watch_reply`, `enabled`, `target_room_id` (default: room kamu) | `POST /api/automations` |
 | `stoa__automation_update` | `automation_id` + salah satu field create kecuali `trigger_type` | `PATCH /api/automations/:id` |
 | `stoa__automation_delete` | `automation_id` | `DELETE /api/automations/:id` |
-| `stoa__connection_list` | — | `GET /api/automations/connections` (`id`, `name`, `provider`, `status`) |
-| `stoa__connection_messages_read` | `connection_id` + `permalink`, atau `channel` + opsional `ts` / `thread_ts`; opsional `mode` (`message` / `thread` / `history`), `limit` (1-200, default 50) | `GET /api/automations/connections/:id/messages` untuk konektor **Slack** (lihat [Baca Riwayat Konektor](#baca-riwayat-konektor)). Hanya konektor yang mengirim automation ke salah satu room kamu; id lain — termasuk yang tidak ada — mengembalikan `agent_scope_denied` |
+| `stoa__connection_list` | — | `GET /api/automations/connections` (`id`, `name`, `provider`, `status`, `readable`) |
+| `stoa__connection_messages_read` | `connection_id` + `permalink`, atau `channel` + opsional `ts` / `thread_ts`; opsional `mode` (`message` / `thread` / `history`), `limit` (1-200, default 50) | `GET /api/automations/connections/:id/messages` untuk konektor **Slack** (lihat [Baca Riwayat Konektor](#baca-riwayat-konektor)). Hanya konektor yang boleh kamu baca (`readable`: izin owner, atau automation ke salah satu room kamu); id lain — termasuk yang tidak ada — mengembalikan `agent_scope_denied` |
 
 Aturan scope sama dengan [Scope Agent](#scope-agent) REST:
 - Tool room hanya bertindak pada room sesi kamu, selama kamu masih peserta. Sesi di luar room mendapat `this MCP session is not bound to a room`.

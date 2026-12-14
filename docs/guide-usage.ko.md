@@ -1131,13 +1131,22 @@ POST /api/rooms/{roomId}/email-reply
 
 도구 접근 권한이 있는 에이전트는 WebSocket 메시지를 통해 활성 연결과 직접 상호작용할 수 있습니다:
 
-- **`connector_list`** — 실행 중인 모든 연결 목록. 응답: `connectors` 배열(id, provider, name, status)을 포함한 `connector_list_result`
+- **`connector_list`** — 실행 중인 모든 연결 목록. 응답: `connectors` 배열(id, provider, name, status, **readable**)을 포함한 `connector_list_result`
 - **`connector_send`** — 커넥터를 통해 채팅에 메시지 전송. 필드: `connector_id`, `chat_id`, `text`. 응답: `ok`(bool)와 실패 시 `error`를 포함한 `connector_send_result`. WhatsApp의 경우 `chat_id`는 JID 형식이어야 합니다 (예: `628xxx@s.whatsapp.net`)
-- **`connector_read`** — 대화 기록 읽기. 필드: `connector_id`, `chat_id`, `limit` (최대 200, 기본값 50). 응답: `ok`와 `messages` 배열(sender, text, direction, timestamp)을 포함한 `connector_read_result`
+- **`connector_read`** — 대화 기록 읽기. 커넥터 읽기 접근 권한이 필요합니다 (아래 참조). 필드: `connector_id`, `chat_id`, `limit` (최대 200, 기본값 50). 응답: `ok`와 `messages` 배열(sender, text, direction, timestamp)을 포함한 `connector_read_result`
+
+#### 커넥터 읽기 접근
+
+에이전트는 접근 권한이 있는 커넥터에 대해서만 대화 기록(`connector_read` 및 REST 엔드포인트)을 읽을 수 있습니다. 접근 권한은 다음 두 가지 방식 중 하나로 부여됩니다:
+
+- **소유자 그랜트** — 소유자가 에이전트에게 해당 커넥터의 접근 권한을 명시적으로 부여합니다. 어느 룸에서든 유효합니다.
+- **자동화 규칙** — 해당 커넥터에 에이전트의 룸을 대상으로 하는 자동화 규칙이 있습니다.
+
+**서브 에이전트**는 자체 그랜트가 필요합니다 — 부모 에이전트에 대한 그랜트는 서브 에이전트에 적용되지 않습니다. 접근 권한의 부여 및 취소는 소유자(사람 세션)만 할 수 있습니다. `connector_list`의 `readable: true`는 호출한 에이전트가 해당 커넥터에 대한 접근 권한을 가짐을 의미합니다.
 
 ### 메시지 기록 REST API
 
-에이전트는 공용 REST 엔드포인트를 통해 `curl`로 커넥터 히스토리를 읽을 수 있습니다:
+에이전트는 공용 REST 엔드포인트를 통해 `curl`로 커넥터 히스토리를 읽을 수 있습니다. 동일한 접근 규칙이 적용됩니다 — 호출하는 에이전트는 커넥터 읽기 접근 권한이 있어야 합니다 (소유자 그랜트 또는 에이전트 룸으로의 자동화):
 
 ```
 GET /api/automations/connections/:id/messages

@@ -1136,13 +1136,22 @@ Untuk email lainnya, tulis draf di thread terlebih dahulu.
 
 Agent yang memiliki akses tool dapat berinteraksi langsung dengan koneksi aktif melalui pesan WebSocket:
 
-- **`connector_list`** — daftar semua koneksi yang berjalan. Respons: `connector_list_result` dengan array `connectors` (id, provider, name, status)
+- **`connector_list`** — daftar semua koneksi yang berjalan. Respons: `connector_list_result` dengan array `connectors` (id, provider, name, status, **readable**)
 - **`connector_send`** — kirim pesan ke chat via koneksi. Field: `connector_id`, `chat_id`, `text`. Respons: `connector_send_result` dengan `ok` (bool) dan `error` jika gagal. Untuk WhatsApp, `chat_id` harus JID (contoh: `628xxx@s.whatsapp.net`)
-- **`connector_read`** — baca riwayat percakapan. Field: `connector_id`, `chat_id`, `limit` (maks 200, default 50). Respons: `connector_read_result` dengan `ok` dan array `messages` (sender, text, direction, timestamp)
+- **`connector_read`** — baca riwayat percakapan. Memerlukan akses baca konektor (lihat di bawah). Field: `connector_id`, `chat_id`, `limit` (maks 200, default 50). Respons: `connector_read_result` dengan `ok` dan array `messages` (sender, text, direction, timestamp)
+
+#### Akses baca konektor
+
+Agent hanya dapat membaca riwayat konektor (`connector_read` dan endpoint REST) untuk konektor yang memiliki izin akses. Akses diberikan dengan salah satu cara berikut:
+
+- **Grant dari pemilik** — pemilik secara eksplisit memberikan akses ke agent untuk konektor tersebut. Berlaku dari room mana pun.
+- **Aturan otomasi** — konektor memiliki aturan otomasi yang menargetkan salah satu room agent.
+
+**Sub-agent** memerlukan grant sendiri — grant ke agent induk tidak berlaku untuk sub-agent. Hanya pemilik (sesi manusia) yang dapat memberi atau mencabut akses. `readable: true` di `connector_list` berarti agent yang memanggil memiliki akses ke konektor tersebut.
 
 ### API Riwayat Pesan (REST)
 
-Agent dapat membaca riwayat konektor via `curl` melalui endpoint REST bersama:
+Agent dapat membaca riwayat konektor via `curl` melalui endpoint REST bersama. Aturan akses yang sama berlaku — agent harus memiliki akses baca konektor (grant dari pemilik atau otomasi ke salah satu roomnya):
 
 ```
 GET /api/automations/connections/:id/messages

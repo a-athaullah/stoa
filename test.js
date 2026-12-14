@@ -3480,6 +3480,81 @@ async function runAsyncUnitTests() {
     });
   }
 
+  await uta('connection grants — validation, idempotent grant/revoke, parent grant not inherited, drop* clean up with foreign_keys OFF', async () => {
+    const Database = require('better-sqlite3');
+    const { createConnectionGrants } = require('./lib/connection-grants');
+    const mem = new Database(':memory:');
+    mem.exec(require('fs').readFileSync(require('path').join(__dirname, 'db', 'schema.sqlite.sql'), 'utf8'));
+    // Boot sequence of a fresh clone: baseline schema, then migrations (sub_agents / room_sub_agents come from one).
+    require('./lib/migrations').runMigrations(mem, require('path').join(__dirname, 'migrations'), { log() {}, error() {} });
+    mem.pragma('foreign_keys = OFF');
+    const actor = (name, type) => Number(mem.prepare('INSERT INTO actors (name, type) VALUES (?, ?)').run(name, type).lastInsertRowid);
+    const P = actor('parent', 'ai'), Q = actor('other', 'ai'), H = actor('owner', 'human');
+    const subOf = (parent, label) => Number(mem.prepare('INSERT INTO sub_agents (parent_actor_id, label) VALUES (?, ?)').run(parent, label).lastInsertRowid);
+    const S1 = subOf(P, 'helper'), S2 = subOf(Q, 'theirs');
+    const conn = () => Number(mem.prepare("INSERT INTO automation_connections (name, provider) VALUES ('c', 'slack')").run().lastInsertRowid);
+    const C1 = conn(), C2 = conn();
+    const events = [];
+    const g = createConnectionGrants({ db: mem, notify: (e) => events.push(e) });
+    const err = (r) => [r.status, r.body.error];
+
+    assert.deepStrictEqual(err(g.grant(99999, { actor_id: P })), [404, 'Not found']);
+    assert.deepStrictEqual(err(g.list(99999)), [404, 'Not found']);
+    assert.deepStrictEqual(err(g.grant(C1, null)), [400, 'Invalid JSON']);
+    assert.deepStrictEqual(err(g.grant(C1, [P])), [400, 'Invalid JSON']);
+    for (const bad of [undefined, null, 0, -1, 1.5, '3']) {
+      assert.deepStrictEqual(err(g.grant(C1, { actor_id: bad })), [400, 'actor_id must be a positive integer'], String(bad));
+    }
+    assert.deepStrictEqual(err(g.grant(C1, { actor_id: H })), [400, 'actor_id must be an agent'], 'human');
+    assert.deepStrictEqual(err(g.grant(C1, { actor_id: 99999 })), [400, 'actor_id must be an agent'], 'unknown actor');
+    assert.deepStrictEqual(err(g.grant(C1, { actor_id: P, sub_agent_id: 'x' })), [400, 'sub_agent_id must be a positive integer']);
+    assert.deepStrictEqual(err(g.grant(C1, { actor_id: P, sub_agent_id: S2 })), [400, 'sub_agent_id does not belong to this agent']);
+    assert.strictEqual(mem.prepare('SELECT COUNT(*) n FROM connection_grants').get().n, 0, 'nothing inserted by a refused grant');
+    assert.strictEqual(events.length, 0);
+
+    assert.strictEqual(g.allowed(P, null, C1), false);
+    const r1 = g.grant(C1, { actor_id: P });
+    assert.strictEqual(r1.status, 200);
+    assert.deepStrictEqual(r1.body.grants.map(x => [x.actor_id, x.actor_name, x.sub_agent_id, x.sub_agent_label]), [[P, 'parent', null, null]]);
+    const at = r1.body.grants[0].granted_at;
+    assert.strictEqual(g.grant(C1, { actor_id: P }).status, 200, 'idempotent');
+    assert.strictEqual(mem.prepare('SELECT COUNT(*) n FROM connection_grants').get().n, 1, 'no duplicate row');
+    assert.strictEqual(g.list(C1).body[0].granted_at, at, 'first granted_at kept');
+    assert.strictEqual(events.length, 1, 'a no-op grant does not broadcast');
+    assert.deepStrictEqual([events[0].type, events[0].connection_id, events[0].grants.length], ['connection_grants_changed', C1, 1]);
+
+    assert.strictEqual(g.allowed(P, null, C1), true);
+    assert.strictEqual(g.allowed(P, null, C2), false, 'other connector');
+    assert.strictEqual(g.allowed(Q, null, C1), false, 'other agent');
+    assert.strictEqual(g.allowed(P, S1, C1), false, "parent grant does not cover its sub-agent");
+    assert.deepStrictEqual([...g.readableIds(P, null)], [C1]);
+    assert.deepStrictEqual([...g.readableIds(P, S1)], []);
+
+    assert.strictEqual(g.grant(C1, { actor_id: P, sub_agent_id: S1 }).status, 200);
+    assert.strictEqual(g.allowed(P, S1, C1), true);
+    assert.strictEqual(g.allowed(Q, S1, C1), false, 'sub-agent id under another parent');
+    assert.deepStrictEqual(g.list(C1).body.map(x => [x.actor_id, x.sub_agent_id, x.sub_agent_label]), [[P, null, null], [P, S1, 'helper']]);
+
+    assert.strictEqual(g.revoke(C1, { actor_id: P }).status, 200);
+    assert.strictEqual(g.allowed(P, null, C1), false, 'revoked');
+    assert.strictEqual(g.allowed(P, S1, C1), true, "revoking the parent's grant leaves the sub-agent's");
+    const n = events.length;
+    assert.strictEqual(g.revoke(C1, { actor_id: P }).status, 200, 'revoke is idempotent');
+    assert.strictEqual(events.length, n, 'a no-op revoke does not broadcast');
+    assert.deepStrictEqual(err(g.revoke(C1, { actor_id: H })), [400, 'actor_id must be an agent']);
+
+    // FK cascade is off here: only the explicit drops remove rows.
+    g.grant(C1, { actor_id: P }); g.grant(C2, { actor_id: P }); g.grant(C2, { actor_id: Q }); g.grant(C2, { actor_id: Q, sub_agent_id: S2 });
+    const rows = () => mem.prepare('SELECT connection_id c, actor_id a, sub_agent_id s FROM connection_grants ORDER BY id').all().map(r => `${r.c}:${r.a}:${r.s}`);
+    g.dropSubAgent(S1);
+    assert.deepStrictEqual(rows(), [`${C1}:${P}:null`, `${C2}:${P}:null`, `${C2}:${Q}:null`, `${C2}:${Q}:${S2}`]);
+    g.dropConnection(C1);
+    assert.deepStrictEqual(rows(), [`${C2}:${P}:null`, `${C2}:${Q}:null`, `${C2}:${Q}:${S2}`]);
+    g.dropActor(Q);
+    assert.deepStrictEqual(rows(), [`${C2}:${P}:null`]);
+    mem.close();
+  });
+
   await uta('createSemanticIndex — worker that cannot start → state failed, search resolves null (keyword fallback)', async () => {
     const Database = require('better-sqlite3');
     const { createSemanticIndex } = require('./lib/semantic-index');
@@ -9344,6 +9419,7 @@ async function req(method, path, body = null, extraHeaders = {}) {
     };
     const r = http.request(opts, res => {
       let data = '';
+      res.setEncoding('utf8'); // a multibyte char split across chunks would otherwise decode as U+FFFD
       res.on('data', c => data += c);
       res.on('end', () => {
         let parsed;
@@ -9370,6 +9446,7 @@ async function rawReq(method, path, body, contentType, extraHeaders = {}) {
     };
     const r = http.request(opts, res => {
       let data = '';
+      res.setEncoding('utf8'); // a multibyte char split across chunks would otherwise decode as U+FFFD
       res.on('data', c => data += c);
       res.on('end', () => {
         let parsed; try { parsed = JSON.parse(data); } catch { parsed = data; }
@@ -15497,14 +15574,14 @@ async function run() {
       }
     });
 
-    await test('Agent automations — connection list has id/name/provider/status only, no secrets', async () => {
+    await test('Agent automations — connection list has id/name/provider/status/readable only, no secrets', async () => {
       const id = scDb.prepare("INSERT INTO automation_connections (name, provider, token_type, credentials, metadata, status) VALUES ('__scope-conn__', 'slack', 'bot', ?, ?, 'disconnected')")
         .run(JSON.stringify({ token: 'xoxb-SECRET-TOKEN', appToken: 'xapp-SECRET' }), JSON.stringify({ smtpHost: 'secret.example' })).lastInsertRowid;
       try {
         const r = await asAgent(agA, 'GET', '/api/automations/connections');
         assert.strictEqual(r.status, 200);
         const c = r.body.find(x => x.id === id);
-        assert.deepStrictEqual(c, { id, name: '__scope-conn__', provider: 'slack', status: 'disconnected' });
+        assert.deepStrictEqual(c, { id, name: '__scope-conn__', provider: 'slack', status: 'disconnected', readable: false });
         assert.ok(!r.raw.includes('SECRET') && !r.raw.includes('secret.example'), 'no credentials/metadata leak');
         const human = await req('GET', '/api/automations/connections');
         assert.strictEqual(human.body.find(x => x.id === id).token, 'xoxb-SECRET-TOKEN', 'session view unchanged');
@@ -34750,7 +34827,7 @@ async function run() {
         assert.deepStrictEqual(mDb.prepare('SELECT name, target_room_id FROM automations WHERE id=?').get(created.id), { name: 'MCP auto', target_room_id: roomA }, 'untouched');
 
         const conns = (await stoaOk(tokA, 'connection_list')).connections;
-        assert.ok(conns.every(cn => Object.keys(cn).sort().join() === 'id,name,provider,status'), 'no credentials');
+        assert.ok(conns.every(cn => Object.keys(cn).sort().join() === 'id,name,provider,readable,status'), 'no credentials');
 
         const mkConn = (provider) => mDb.prepare("INSERT INTO automation_connections (name, provider, token_type, status) VALUES ('__test-mcp-slack__', ?, 'bot', 'disconnected')").run(provider).lastInsertRowid;
         const fedSlack = mkConn('slack'), foreignSlack = mkConn('slack'), fedEmail = mkConn('email');
@@ -34773,6 +34850,124 @@ async function run() {
         assert.strictEqual(mDb.prepare('SELECT 1 FROM automations WHERE id=?').get(created.id), undefined);
         assert.deepStrictEqual(autoNotices(roomA, since).map(s => s.split(' automation ')[0]), ['__test-mcp-a created', '__test-mcp-a updated', '__test-mcp-a deleted']);
       } finally { mDb.prepare('DELETE FROM automations WHERE id=?').run(created.id); }
+    });
+
+    // Connector read grants (task #53, lib/connection-grants.js): the owner grants an agent / a sub-agent read access
+    // to a connector from any room, next to the older rule (automation into one of its rooms).
+    await test('Connector grants — owner-only routes; grant works from any room, revoke takes it back, older rule kept; sub-agent needs its own grant; readable; deletes clear grants', async () => {
+      const mkConn = (provider) => Number(mDb.prepare("INSERT INTO automation_connections (name, provider, token_type, status) VALUES ('__test-grant__', ?, 'bot', 'disconnected')").run(provider).lastInsertRowid);
+      const wa = mkConn('whatsapp'), slack = mkConn('slack'), fedB = mkConn('whatsapp'), doomed = mkConn('whatsapp');
+      const feedB = Number(mDb.prepare("INSERT INTO automations (name, trigger_type, trigger_event, target_room_id, prompt_template, enabled, connection_id) VALUES ('__test-grant-feed__', 'whatsapp', 'message', ?, 'x', 0, ?)").run(roomB, fedB).lastInsertRowid);
+      const asA = { 'x-agent-id': String(agA.actorId), 'x-agent-secret': agA.secret };
+      const asB = { 'x-agent-id': String(agB.actorId), 'x-agent-secret': agB.secret };
+      const asSub = subHeaders();
+      const read = (h, id = wa) => asAnon(() => req('GET', `/api/automations/connections/${id}/messages?chatId=__grant`, null, h)).then(r => r.status);
+      const link = 'https://x.slack.com/archives/C0123ABC/p1712345678123456';
+      const slackRead = (tok) => stoaErr(tok, 'connection_messages_read', { connection_id: slack, permalink: link });
+      const readable = async (tok) => Object.fromEntries((await stoaOk(tok, 'connection_list')).connections.filter(c => [wa, slack, fedB].includes(c.id)).map(c => [c.id, c.readable]));
+      const restReadable = async (h) => Object.fromEntries((await asAnon(() => req('GET', '/api/automations/connections', null, h))).body.filter(c => [wa, slack, fedB].includes(c.id)).map(c => [c.id, c.readable]));
+      const grantsUrl = (id = wa) => `/api/automations/connections/${id}/grants`;
+      const grantRows = (id) => mDb.prepare('SELECT actor_id, sub_agent_id FROM connection_grants WHERE connection_id=? ORDER BY id').all(id);
+      const humanId = mDb.prepare("SELECT id FROM actors WHERE type='human' ORDER BY id LIMIT 1").get().id;
+      const humanWs = await openWsConnection(`ws://${HOST}:${PORT}`, sessionCookie);
+      let subB = null, subTmp = null, agentTmp = null;
+      try {
+        humanWs.send(JSON.stringify({ type: 'join_room', room_id: roomA }));
+        await waitForWsMessage(humanWs, m => m.type === 'history');
+
+        // No grant, no automation into their rooms: nobody reads.
+        assert.deepStrictEqual([await read(asA), await read(asSub), await read(asB)], [403, 403, 403]);
+        assert.strictEqual(await slackRead(tokA), 'agent_scope_denied');
+        assert.deepStrictEqual(await readable(tokA), { [wa]: false, [slack]: false, [fedB]: false });
+
+        // Agent and sub-agent credentials never reach the grant routes (no self-grant); no MCP tool either.
+        for (const [who, h] of [['agent', asA], ['sub-agent', asSub], ['other agent', asB]]) {
+          for (const [m, body] of [['GET', null], ['POST', { actor_id: agA.actorId }], ['DELETE', { actor_id: agA.actorId }]]) {
+            const r = await asAnon(() => req(m, grantsUrl(), body, h));
+            assert.deepStrictEqual([r.status, r.body?.error], [403, 'agent_scope_denied'], `${who} ${m}`);
+          }
+        }
+        assert.ok(!(await listAll(tokA)).some(t => /grant/.test(t.name)), 'no grant tool over MCP');
+        assert.deepStrictEqual(grantRows(wa), [], 'nothing granted by an agent');
+
+        // Owner validation.
+        const status = async (m, body, id) => { const r = await req(m, grantsUrl(id), body); return [r.status, r.body.error]; };
+        assert.deepStrictEqual(await status('POST', { actor_id: agA.actorId }, 99999999), [404, 'Not found']);
+        assert.deepStrictEqual(await status('GET', null, 99999999), [404, 'Not found']);
+        assert.deepStrictEqual(await status('POST', { actor_id: humanId }), [400, 'actor_id must be an agent']);
+        assert.deepStrictEqual(await status('POST', { actor_id: 99999999 }), [400, 'actor_id must be an agent']);
+        assert.deepStrictEqual(await status('POST', { actor_id: '1' }), [400, 'actor_id must be a positive integer']);
+        const sb = await req('POST', `/api/actors/${agB.actorId}/sub-agents`, { label: 'grantb', tier: 'quick', workdir: '/tmp/stoa-test-grant-b' });
+        assert.strictEqual(sb.status, 201, sb.raw);
+        subB = sb.body.id;
+        assert.deepStrictEqual(await status('POST', { actor_id: agA.actorId, sub_agent_id: subB }), [400, 'sub_agent_id does not belong to this agent']);
+        assert.strictEqual((await status('PUT', { actor_id: agA.actorId }))[0], 405);
+        assert.deepStrictEqual(grantRows(wa), [], 'refused grants insert nothing');
+
+        // Grant agA: it reads from roomA although no automation of wa targets any of its rooms.
+        const ev = waitForWsMessage(humanWs, m => m.type === 'connection_grants_changed' && m.connection_id === wa, 5000);
+        const g1 = await req('POST', grantsUrl(), { actor_id: agA.actorId });
+        assert.strictEqual(g1.status, 200, g1.raw);
+        assert.deepStrictEqual(g1.body.grants.map(x => [x.actor_id, x.actor_name, x.sub_agent_id, x.sub_agent_label, typeof x.granted_at]), [[agA.actorId, '__test-mcp-a', null, null, 'string']]);
+        assert.deepStrictEqual((await ev).grants.map(x => x.actor_id), [agA.actorId], 'owner browsers are told');
+        assert.strictEqual((await req('POST', grantsUrl(), { actor_id: agA.actorId })).status, 200, 'idempotent');
+        assert.strictEqual(grantRows(wa).length, 1, 'no duplicate');
+        assert.strictEqual(await read(asA), 200);
+        assert.strictEqual(await read(asB), 403, 'only the agent granted');
+        assert.strictEqual((await req('POST', grantsUrl(slack), { actor_id: agA.actorId })).status, 200);
+        assert.match(await slackRead(tokA), /is not connected \(status: disconnected\)/, 'MCP read passes the scope check');
+        assert.deepStrictEqual(await readable(tokA), { [wa]: true, [slack]: true, [fedB]: false });
+        assert.deepStrictEqual(await restReadable(asA), { [wa]: true, [slack]: true, [fedB]: false }, 'REST list says the same');
+
+        // Older rule still works: fedB feeds an automation into roomB (agB's room), no grant needed.
+        assert.strictEqual(await read(asB, fedB), 200);
+        assert.deepStrictEqual(await readable(tokB), { [wa]: false, [slack]: false, [fedB]: true });
+
+        // The parent's grant does not cover its sub-agent; the sub-agent's own grant does.
+        assert.strictEqual(await read(asSub), 403);
+        assert.strictEqual(await slackRead(tokSub), 'agent_scope_denied');
+        assert.deepStrictEqual(await readable(tokSub), { [wa]: false, [slack]: false, [fedB]: false });
+        assert.deepStrictEqual(await restReadable(asSub), { [wa]: false, [slack]: false, [fedB]: false });
+        assert.strictEqual((await req('POST', grantsUrl(), { actor_id: agA.actorId, sub_agent_id: sub.id })).status, 200);
+        assert.strictEqual(await read(asSub), 200);
+        assert.deepStrictEqual(await readable(tokSub), { [wa]: true, [slack]: false, [fedB]: false });
+        assert.deepStrictEqual((await req('GET', grantsUrl())).body.map(x => [x.actor_id, x.sub_agent_id, x.sub_agent_label]),
+          [[agA.actorId, null, null], [agA.actorId, sub.id, 'mcpsub']]);
+
+        // Revoke the parent: it loses access, the sub-agent keeps its own. DELETE also takes the query string.
+        const rv = await req('DELETE', grantsUrl(), { actor_id: agA.actorId });
+        assert.deepStrictEqual([rv.status, rv.body.grants.length], [200, 1]);
+        assert.deepStrictEqual([await read(asA), await read(asSub)], [403, 200]);
+        assert.strictEqual((await req('DELETE', `${grantsUrl()}?actor_id=${agA.actorId}&sub_agent_id=${sub.id}`)).status, 200);
+        assert.strictEqual(await read(asSub), 403, 'revoked');
+        assert.strictEqual((await req('DELETE', grantsUrl(), { actor_id: agA.actorId })).status, 200, 'revoke is idempotent');
+        assert.deepStrictEqual(await status('DELETE', null), [400, 'Invalid JSON']);
+
+        // Deleting a sub-agent, an agent or a connector removes their grants.
+        const st = await req('POST', `/api/actors/${agA.actorId}/sub-agents`, { label: 'granttmp', tier: 'quick', workdir: '/tmp/stoa-test-grant-tmp' });
+        assert.strictEqual(st.status, 201, st.raw);
+        subTmp = st.body.id;
+        agentTmp = Number(mDb.prepare("INSERT INTO actors (name, type) VALUES ('__test-grant-agent__', 'ai')").run().lastInsertRowid);
+        for (const body of [{ actor_id: agA.actorId, sub_agent_id: subTmp }, { actor_id: agentTmp }, { actor_id: agB.actorId }]) {
+          assert.strictEqual((await req('POST', grantsUrl(doomed), body)).status, 200);
+          assert.strictEqual((await req('POST', grantsUrl(fedB), body)).status, 200);
+        }
+        assert.strictEqual((await req('DELETE', `/api/sub-agents/${subTmp}`)).status, 204);
+        subTmp = null;
+        assert.strictEqual((await req('DELETE', `/api/actors/${agentTmp}`)).status, 204);
+        agentTmp = null;
+        assert.deepStrictEqual(grantRows(fedB), [{ actor_id: agB.actorId, sub_agent_id: null }], 'sub-agent and agent grants gone');
+        assert.strictEqual((await req('DELETE', `/api/automations/connections/${doomed}`)).status, 200);
+        assert.deepStrictEqual(grantRows(doomed), [], 'connector grants gone');
+      } finally {
+        humanWs.close();
+        if (subTmp) await req('DELETE', `/api/sub-agents/${subTmp}`);
+        if (agentTmp) mDb.prepare('DELETE FROM actors WHERE id=?').run(agentTmp);
+        if (subB) await req('DELETE', `/api/sub-agents/${subB}`);
+        mDb.prepare('DELETE FROM automations WHERE id=?').run(feedB);
+        mDb.prepare(`DELETE FROM connection_grants WHERE connection_id IN (${[wa, slack, fedB, doomed].join(',')})`).run();
+        mDb.prepare(`DELETE FROM automation_connections WHERE id IN (${[wa, slack, fedB, doomed].join(',')})`).run();
+      }
     });
 
     await test('MCP stoa tools — session without a room: room tools refused, own actor tools still work', async () => {

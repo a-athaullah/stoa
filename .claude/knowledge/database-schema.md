@@ -214,6 +214,21 @@ CREATE TABLE automation_connections (
 
 ---
 
+### connection_grants
+Owner-given read access to a connector for an agent (`sub_agent_id` NULL) or one of its sub-agents (task #53, `lib/connection-grants.js`). Unique per `(connection_id, actor_id, IFNULL(sub_agent_id,0))`. FKs cascade, but every delete path (connector, actor, sub-agent) also removes rows explicitly.
+
+```sql
+CREATE TABLE connection_grants (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  connection_id INTEGER NOT NULL REFERENCES automation_connections(id) ON DELETE CASCADE,
+  actor_id INTEGER NOT NULL REFERENCES actors(id) ON DELETE CASCADE,
+  sub_agent_id INTEGER REFERENCES sub_agents(id) ON DELETE CASCADE,  -- NULL = the agent itself
+  granted_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+```
+
+---
+
 ### automations
 Webhook → room message triggers.
 
