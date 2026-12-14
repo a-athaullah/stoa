@@ -9419,6 +9419,7 @@ async function req(method, path, body = null, extraHeaders = {}) {
     };
     const r = http.request(opts, res => {
       let data = '';
+      res.setEncoding('utf8'); // a multibyte char split across chunks would otherwise decode as U+FFFD
       res.on('data', c => data += c);
       res.on('end', () => {
         let parsed;
@@ -9445,6 +9446,7 @@ async function rawReq(method, path, body, contentType, extraHeaders = {}) {
     };
     const r = http.request(opts, res => {
       let data = '';
+      res.setEncoding('utf8'); // a multibyte char split across chunks would otherwise decode as U+FFFD
       res.on('data', c => data += c);
       res.on('end', () => {
         let parsed; try { parsed = JSON.parse(data); } catch { parsed = data; }
