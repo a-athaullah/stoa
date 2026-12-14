@@ -636,6 +636,7 @@ function _createThreadPanel() {
 
   // Keyboard handling for thread input
   inputEl.addEventListener('keydown', e => {
+    if (isImeComposing(e)) return;
     if (skillInputId === 'thread-msg-input' && isSkillPopupOpen()) {
       if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
         e.preventDefault();

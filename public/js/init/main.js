@@ -80,6 +80,7 @@ async function init() {
   const input = document.getElementById('msg-input');
   input.addEventListener('input', onComposerInput);
   input.addEventListener('keydown', e => {
+    if (isImeComposing(e)) return;
     const popup = document.getElementById('skill-popup');
     const popupOpen = popup.style.display !== 'none';
     const mPopup = document.getElementById('mention-popup');
