@@ -685,7 +685,7 @@ class ConnectionManager extends EventEmitter {
     this._conns.set(conn.id, ec);
     try {
       await ec.start({
-        host,
+        host: target.host,
         port: meta.port || 993,
         secure: meta.secure !== false,
         user: creds.user,
