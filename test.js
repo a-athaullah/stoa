@@ -17522,6 +17522,66 @@ async function run() {
     assert.strictEqual(r.status, 400);
   });
 
+  // Task #56: editing an email connection must never wipe the stored address.
+  await test('PATCH /api/automations/connections/:id — email: empty user → 400, creds intact', async () => {
+    if (!_emailConnId) { console.log('    (skipped)'); return; }
+    const db = require('./db');
+    const before = db.prepare('SELECT credentials, name FROM automation_connections WHERE id=?').get(_emailConnId);
+    for (const bad of ['', '   ', 123, null, {}]) {
+      const r = await req('PATCH', `/api/automations/connections/${_emailConnId}`, { name: 'Renamed', user: bad });
+      assert.strictEqual(r.status, 400, `user=${JSON.stringify(bad)} should be rejected`);
+    }
+    const after = db.prepare('SELECT credentials, name FROM automation_connections WHERE id=?').get(_emailConnId);
+    assert.strictEqual(after.credentials, before.credentials, 'credentials must be untouched');
+    assert.strictEqual(after.name, before.name, 'rejected PATCH must not apply other fields');
+    const g = await req('GET', `/api/automations/connections/${_emailConnId}`);
+    assert.strictEqual(g.body.user, 'test@gmail.com');
+    assert.strictEqual(g.body.hasPassword, true);
+  });
+
+  await test('PATCH /api/automations/connections/:id — email: empty/non-string password → 400', async () => {
+    if (!_emailConnId) { console.log('    (skipped)'); return; }
+    const db = require('./db');
+    const before = db.prepare('SELECT credentials FROM automation_connections WHERE id=?').get(_emailConnId).credentials;
+    for (const bad of ['', 42]) {
+      const r = await req('PATCH', `/api/automations/connections/${_emailConnId}`, { password: bad });
+      assert.strictEqual(r.status, 400);
+    }
+    assert.strictEqual(db.prepare('SELECT credentials FROM automation_connections WHERE id=?').get(_emailConnId).credentials, before);
+  });
+
+  await test('PATCH /api/automations/connections/:id — email: host empty/private → 400', async () => {
+    if (!_emailConnId) { console.log('    (skipped)'); return; }
+    const db = require('./db');
+    for (const bad of ['', '127.0.0.1', 'localhost']) {
+      const r = await req('PATCH', `/api/automations/connections/${_emailConnId}`, { host: bad });
+      assert.strictEqual(r.status, 400, `host=${bad} should be rejected`);
+    }
+    assert.strictEqual(JSON.parse(db.prepare('SELECT metadata FROM automation_connections WHERE id=?').get(_emailConnId).metadata).host, 'imap.gmail.com');
+  });
+
+  await test('PATCH /api/automations/connections/:id — email: no user field / same user keeps creds & status', async () => {
+    if (!_emailConnId) { console.log('    (skipped)'); return; }
+    const db = require('./db');
+    // Force a "connected" status so we can observe that a no-op save does not disconnect.
+    db.prepare("UPDATE automation_connections SET status='connected' WHERE id=?").run(_emailConnId);
+    const before = db.prepare('SELECT credentials FROM automation_connections WHERE id=?').get(_emailConnId).credentials;
+    const r1 = await req('PATCH', `/api/automations/connections/${_emailConnId}`, { folder: 'INBOX', preset: 'gmail' });
+    assert.strictEqual(r1.status, 200);
+    const r2 = await req('PATCH', `/api/automations/connections/${_emailConnId}`, { user: ' test@gmail.com ', host: 'imap.gmail.com', port: 993, secure: true });
+    assert.strictEqual(r2.status, 200);
+    const row = db.prepare('SELECT credentials, status FROM automation_connections WHERE id=?').get(_emailConnId);
+    assert.strictEqual(row.credentials, before, 'credentials must be unchanged');
+    assert.strictEqual(row.status, 'connected', 'unchanged connection params must not force a reconnect');
+    // A real change still updates the address and forces a reconnect.
+    const r3 = await req('PATCH', `/api/automations/connections/${_emailConnId}`, { user: 'other@gmail.com' });
+    assert.strictEqual(r3.status, 200);
+    const row2 = db.prepare('SELECT credentials, status FROM automation_connections WHERE id=?').get(_emailConnId);
+    assert.strictEqual(JSON.parse(row2.credentials).user, 'other@gmail.com');
+    assert.strictEqual(row2.status, 'disconnected');
+    await req('PATCH', `/api/automations/connections/${_emailConnId}`, { user: 'test@gmail.com' });
+  });
+
   await test('POST /api/automations/connections/test-email — missing fields → 400', async () => {
     const r = await req('POST', '/api/automations/connections/test-email', { host: 'imap.gmail.com' });
     assert.strictEqual(r.status, 400);
