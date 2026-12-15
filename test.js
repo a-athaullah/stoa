@@ -17656,6 +17656,38 @@ async function run() {
     assert.match(r.stderr, /\[conn:7\] Slack ack failed \(slack_socket_mode_no_reply_received_error\)/);
   });
 
+  await test('ConnectionManager._startEmailConnection — passes the guarded host name to EmailConnection.start (regression: "host is not defined")', async () => {
+    const cm = require('./connection-manager');
+    const guard = require('./lib/mail-host-guard');
+    const { encrypt } = require('./lib/credentials');
+    const origResolve = guard.resolvePublicMailHost;
+    const origStart = cm.EmailConnection.prototype.start;
+    const origStop = cm.EmailConnection.prototype.stop;
+    let startArgs = null;
+    const statuses = [];
+    guard.resolvePublicMailHost = async (h) => ({ host: String(h).trim(), address: '93.184.216.34' });
+    cm.EmailConnection.prototype.start = async function (opts) { startArgs = opts; this.running = true; };
+    cm.EmailConnection.prototype.stop = async function () { this.running = false; };
+    const connId = 987654;
+    try {
+      await cm.startConnection({
+        id: connId, provider: 'email', token_type: 'password',
+        credentials: JSON.stringify({ user: 'someone@example.com', password: encrypt('app-pass') }),
+        metadata: JSON.stringify({ host: ' imap.example.com ', port: 993, secure: true, folder: 'INBOX', allowedSenders: ['*@example.com'] }),
+      }, (id, status, err) => statuses.push([id, status, err]));
+      assert.ok(startArgs, 'EmailConnection.start was called');
+      assert.strictEqual(startArgs.host, 'imap.example.com', 'host comes from the guard (trimmed name, not the pinned address)');
+      assert.strictEqual(startArgs.user, 'someone@example.com');
+      assert.strictEqual(startArgs.password, 'app-pass');
+      assert.deepStrictEqual(statuses.at(-1), [connId, 'connected', null]);
+    } finally {
+      await cm.stopConnection(connId);
+      guard.resolvePublicMailHost = origResolve;
+      cm.EmailConnection.prototype.start = origStart;
+      cm.EmailConnection.prototype.stop = origStop;
+    }
+  });
+
   await test('EmailConnection._applyMailboxStatus — BigInt uidValidity → JSON-serializable number', () => {
     const { EmailConnection } = require('./connection-manager');
     const ec = new EmailConnection(0);
