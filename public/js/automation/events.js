@@ -38,7 +38,8 @@ function autoBindEvents(container) {
       emailHost: meta.host || 'imap.gmail.com',
       emailPort: meta.port || 993,
       emailSecure: meta.secure !== false,
-      emailUser: meta.user || '',
+      // address lives in top-level conn.user (from credentials), not metadata
+      emailUser: conn.user || '',
       emailPassword: '',
       emailFolder: meta.folder || 'INBOX',
       emailAllowedSenders: (meta.allowedSenders || []).join('\n'),

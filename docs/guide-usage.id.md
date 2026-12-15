@@ -1037,7 +1037,7 @@ Email masuk memicu aturan automation. Agent juga bisa **membalas** email tersebu
 
 > **Outlook / Microsoft 365:** Belum didukung di versi ini — Microsoft sudah menonaktifkan autentikasi IMAP dasar. Dukungan OAuth2 direncanakan untuk rilis berikutnya.
 
-**Test connection:** Klik **Test connection** sebelum menyimpan untuk memverifikasi kredensial dan konektivitas. Di mode edit, kosongkan field password untuk memakai password tersimpan (terenkripsi) — password tersimpan tidak pernah ditampilkan lagi setelah setup awal.
+**Test connection:** Klik **Test connection** sebelum menyimpan untuk memverifikasi kredensial dan konektivitas. Di mode edit, kosongkan field password untuk memakai password tersimpan (terenkripsi) — password tersimpan tidak pernah ditampilkan lagi setelah setup awal. Alamat email terisi dari connection yang tersimpan. Menyimpan tanpa mengubah alamat, password, host, port, atau keamanan membuat connection tetap terhubung; mengubah salah satunya memutus connection agar tersambung ulang dengan setelan baru. Alamat kosong ditolak.
 
 **Penyimpanan password:** Password disimpan terenkripsi di server dan tidak pernah dikembalikan melalui API.
 

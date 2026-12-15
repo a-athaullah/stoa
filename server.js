@@ -5691,10 +5691,34 @@ Write-Host "Logs   : pm2 logs $AgentName"
       let tokenType = conn.token_type;
       let tokenChanged = false;
       if (conn.provider === 'email') {
+        // Validate credential fields before any mutation: an empty/non-string user or password
+        // must never overwrite stored credentials (task #56).
+        if (body.user !== undefined && (typeof body.user !== 'string' || !body.user.trim())) {
+          res.writeHead(400); return res.end(JSON.stringify({ error: 'user must be a non-empty string' }));
+        }
+        if (body.password !== undefined && (typeof body.password !== 'string' || !body.password)) {
+          res.writeHead(400); return res.end(JSON.stringify({ error: 'password must be a non-empty string' }));
+        }
+        if (body.host !== undefined) {
+          const h = typeof body.host === 'string' ? body.host.trim() : '';
+          if (!h) { res.writeHead(400); return res.end(JSON.stringify({ error: 'host cannot be empty' })); }
+          // SSRF: same save-time guard as POST; the DNS check still runs on every connect.
+          if (isPrivateHostLiteral(h)) { res.writeHead(400); return res.end(JSON.stringify({ error: 'Private/loopback hosts not allowed' })); }
+        }
         let needReconnect = false;
-        if (body.host !== undefined)           { meta3.host = (body.host || '').trim(); needReconnect = true; }
-        if (body.port !== undefined)           { meta3.port = parseInt(body.port) || 993; needReconnect = true; }
-        if (body.secure !== undefined)         { meta3.secure = body.secure !== false; needReconnect = true; }
+        // Reconnect only when a connection parameter actually changes, so a no-op Save keeps the connection up.
+        if (body.host !== undefined) {
+          const h = body.host.trim();
+          if (h !== meta3.host) { meta3.host = h; needReconnect = true; }
+        }
+        if (body.port !== undefined) {
+          const pt = parseInt(body.port) || 993;
+          if (pt !== meta3.port) { meta3.port = pt; needReconnect = true; }
+        }
+        if (body.secure !== undefined) {
+          const sc = body.secure !== false;
+          if (sc !== meta3.secure) { meta3.secure = sc; needReconnect = true; }
+        }
         if (body.folder !== undefined)           meta3.folder = (body.folder || 'INBOX').trim();
         if (body.preset !== undefined)           meta3.preset = body.preset;
         if (body.requireAuthPass !== undefined)  meta3.requireAuthPass = body.requireAuthPass !== false;
@@ -5707,7 +5731,10 @@ Write-Host "Logs   : pm2 logs $AgentName"
           if (!senders.length) { res.writeHead(400); return res.end(JSON.stringify({ error: 'allowedSenders must contain at least one address' })); }
           meta3.allowedSenders = senders.map(s => s.trim());
         }
-        if (body.user !== undefined) { creds.user = body.user.trim(); needReconnect = true; }
+        if (body.user !== undefined) {
+          const u = body.user.trim();
+          if (u !== creds.user) { creds.user = u; needReconnect = true; }
+        }
         if (body.password !== undefined) {
           const { encrypt } = require('./lib/credentials');
           creds.password = encrypt(body.password);

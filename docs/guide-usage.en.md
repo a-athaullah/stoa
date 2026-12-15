@@ -1036,7 +1036,7 @@ Incoming email triggers automation rules. Agents can also **reply** to those ema
 
 > **Outlook / Microsoft 365:** Not supported in this version — Microsoft has disabled basic IMAP authentication. OAuth2 support is planned for a future release.
 
-**Test connection:** Click **Test connection** before saving to verify credentials and connectivity. In edit mode, leave the password field empty to use the stored (encrypted) password — the stored password is never shown after initial setup.
+**Test connection:** Click **Test connection** before saving to verify credentials and connectivity. In edit mode, leave the password field empty to use the stored (encrypted) password — the stored password is never shown after initial setup. The email address is filled in from the saved connection. Saving without changing the address, password, host, port or security keeps the connection connected; changing any of them disconnects it so it can reconnect with the new settings. An empty address is refused.
 
 **Password storage:** The password is stored encrypted on the server and is never returned via the API.
 

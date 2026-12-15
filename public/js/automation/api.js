@@ -26,7 +26,8 @@ async function autoDoConnSave() {
           payload.port = parseInt(f.emailPort) || 993;
           payload.secure = true;
         }
-        payload.user = f.emailUser.trim();
+        // only send user when filled: an empty value must never wipe the stored address
+        if (f.emailUser.trim()) payload.user = f.emailUser.trim();
         if (f.emailPassword) payload.password = f.emailPassword;
         payload.folder = (f.emailFolder || 'INBOX').trim();
         payload.allowedSenders = f.emailAllowedSenders.split('\n').map(s => s.trim()).filter(Boolean);
