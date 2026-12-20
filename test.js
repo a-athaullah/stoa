@@ -17193,12 +17193,14 @@ async function run() {
       log: (line, level) => { if (level === 'error') errors.push(line); },
     };
     const lib = require('./lib/slack-automation');
-    const autos = () => db.prepare("SELECT * FROM automations WHERE enabled=1 AND trigger_type='slack' AND trigger_event='message'").all();
+    const autos = (type = 'message') => db.prepare("SELECT * FROM automations WHERE enabled=1 AND trigger_type='slack' AND trigger_event=?").all(type);
+    const logs = [];
+    deps.log = (line, level) => { logs.push(line); if (level === 'error') errors.push(line); };
     return {
-      db, posts, broadcasts, errors,
-      addAuto({ room, watch = false, conds = [], template = 'P {{slack_message_text}}' }) {
-        const id = db.prepare('INSERT INTO automations (target_room_id, watch_reply, trigger_conditions, prompt_template) VALUES (?,?,?,?)')
-          .run(room, watch ? 1 : 0, JSON.stringify(conds), template).lastInsertRowid;
+      db, posts, broadcasts, errors, logs,
+      addAuto({ room, watch = false, conds = [], template = 'P {{slack_message_text}}', event = 'message' }) {
+        const id = db.prepare('INSERT INTO automations (target_room_id, watch_reply, trigger_conditions, prompt_template, trigger_event) VALUES (?,?,?,?,?)')
+          .run(room, watch ? 1 : 0, JSON.stringify(conds), template, event).lastInsertRowid;
         db.prepare('UPDATE automations SET name=? WHERE id=?').run('auto-' + id, id);
         return Number(id);
       },
@@ -17207,9 +17209,17 @@ async function run() {
           .run(room, autoId, 'auto-' + autoId, threadTs).lastInsertRowid);
       },
       runTop: (event, opts = {}) => lib.runSlackAutomations(deps, { automations: autos(), event, eventType: 'message', workspace: 'acme', ...opts }),
-      reply: (event) => lib.routeWatchedSlackReply(deps, {
-        watchers: lib.findWatchingThreads(db, event.thread_ts), automations: autos(), event, senderName: 'Name-' + event.user, workspace: 'acme',
+      reply: (event, { eventType = 'message', route = true } = {}) => lib.routeWatchedSlackReply(deps, {
+        watchers: lib.findWatchingThreads(db, event.thread_ts), automations: autos(eventType), broadcastAutomations: autos('message'),
+        event, eventType, senderName: 'Name-' + event.user, workspace: 'acme', route,
       }),
+      // Mirrors the server's slack_event handler for a reply in a watched thread:
+      // event dedup gate, then route once per ts, then this event type's automations.
+      gate: lib.createSlackEventGate(),
+      async deliver(eventType, event) {
+        if (!this.gate.claimEvent(eventType, event, false)) return null;
+        return this.reply(event, { eventType, route: this.gate.claimWatchRoute(event) });
+      },
     };
   }
 
@@ -17222,7 +17232,8 @@ async function run() {
     assert.ok(!handler.includes("'bot_message'"), 'bot_message must NOT be in denylist');
     assert.ok(handler.includes('!isEdit'), 'watch_reply must skip edits');
     assert.ok(handler.includes('isSelfMessage'), "watched-thread path must ignore Stoa's own replies");
-    assert.ok(handler.includes('watch:${event.ts}:${event.channel}'), 'message + app_mention of one reply are handled once');
+    assert.ok(handler.includes('_slackGate.claimEvent(eventType, event, isEdit)'), 'redelivered events are dropped');
+    assert.ok(handler.includes('_slackGate.claimWatchRoute(event)'), 'message + app_mention of one reply are routed once');
   });
 
   console.log('\n[Slack automation — watched thread replies]');
@@ -17308,6 +17319,75 @@ async function run() {
     assert.deepStrictEqual(h.posts.map(p => [p.room, p.threadId]).sort((x, y) => x[0] - y[0]), [[68, reviewRoot], [4504, rootId]]);
     assert.ok(h.posts.every(p => p.content.startsWith('[New Reply on Thread]:')));
     assert.strictEqual(h.db.prepare('SELECT run_count FROM automations WHERE id=?').get(review).run_count, 1);
+  });
+
+  await test('slack automation: Aan case — mention in a PR-review thread reaches room 68 AND fires the war-room automation once', async () => {
+    const h = _slackAutoHarness();
+    const prReview = h.addAuto({ room: 68, watch: true, conds: [{ field: 'message_text', op: 'contains', value: 'pull/' }] });
+    const mention = h.addAuto({ room: 4510, watch: true, conds: [{ field: 'message_text', op: 'contains', value: '<@UHZUBSYER>' }] });
+    const root68 = h.watchRoot(68, '700.0', prReview);
+    const ev = { ts: '700.9', thread_ts: '700.0', channel: 'C0CU', user: 'U5', text: 'cc <@UHZUBSYER> tolong cek' };
+    // Slack: message + app_mention of the same reply, then a redelivery of each.
+    await h.deliver('message', ev);
+    await h.deliver('app_mention', ev);
+    await h.deliver('message', { ...ev });
+    await h.deliver('app_mention', { ...ev });
+
+    const in68 = h.posts.filter(p => p.room === 68);
+    assert.strictEqual(in68.length, 1, 'routed to the watching PR thread exactly once');
+    assert.strictEqual(in68[0].threadId, root68);
+    assert.ok(in68[0].content.startsWith('[New Reply on Thread]:'));
+    const in4510 = h.posts.filter(p => p.room === 4510);
+    assert.strictEqual(in4510.length, 1, 'war-room automation fired exactly once');
+    assert.strictEqual(in4510[0].automation.id, mention);
+    assert.strictEqual(h.db.prepare('SELECT run_count FROM automations WHERE id=?').get(mention).run_count, 1);
+    assert.strictEqual(h.db.prepare('SELECT run_count FROM automations WHERE id=?').get(prReview).run_count, 0, 'room 68 automation not re-run');
+    assert.ok(h.logs.some(l => l.includes(`[automation:auto-${mention}] condition_matched`) && l.endsWith(`(via watched thread ${root68})`)), 'log says it came via the watched thread');
+  });
+
+  await test('slack automation: app_mention automations of another room fire from a watched-thread reply, once', async () => {
+    const h = _slackAutoHarness();
+    const watch = h.addAuto({ room: 68, watch: true });
+    const onMention = h.addAuto({ room: 4510, event: 'app_mention' });
+    const onMentionSameRoom = h.addAuto({ room: 68, event: 'app_mention' });
+    h.watchRoot(68, '800.0', watch);
+    const ev = { ts: '800.1', thread_ts: '800.0', channel: 'C1', user: 'U5', text: '<@UBOT> halo' };
+    // app_mention may arrive first: it routes; message then routes nothing new.
+    await h.deliver('app_mention', ev);
+    await h.deliver('message', ev);
+    assert.strictEqual(h.posts.filter(p => p.room === 68).length, 1, 'routed once; the watching room\'s own app_mention automation is skipped');
+    assert.deepStrictEqual(h.posts.filter(p => p.room === 4510).map(p => p.automation.id), [onMention]);
+    assert.strictEqual(h.db.prepare('SELECT run_count FROM automations WHERE id=?').get(onMentionSameRoom).run_count, 0);
+  });
+
+  await test('slack automation: after the other room starts watching, the next reply reaches both threads and fires nothing', async () => {
+    const h = _slackAutoHarness();
+    const prReview = h.addAuto({ room: 68, watch: true, conds: [{ field: 'message_text', op: 'contains', value: 'pull/' }] });
+    const mention = h.addAuto({ room: 4510, watch: true, conds: [{ field: 'message_text', op: 'contains', value: '<@UA>' }] });
+    const root68 = h.watchRoot(68, '900.0', prReview);
+    await h.deliver('message', { ts: '900.1', thread_ts: '900.0', channel: 'C1', user: 'U5', text: '<@UA> cek' });
+    const root4510 = h.posts.find(p => p.room === 4510).id;
+    h.posts.length = 0;
+    const r = await h.deliver('message', { ts: '900.2', thread_ts: '900.0', channel: 'C1', user: 'U6', text: '<@UA> update lagi' });
+    assert.deepStrictEqual(r.firedAutomationIds, [], 'both rooms watch now: no new runs');
+    assert.deepStrictEqual(h.posts.map(p => [p.room, p.threadId]).sort((x, y) => x[0] - y[0]), [[68, root68], [4510, root4510]]);
+    assert.strictEqual(h.db.prepare('SELECT run_count FROM automations WHERE id=?').get(mention).run_count, 1);
+  });
+
+  await test('slack automation: event gate — redelivery and edits keyed separately, reactions by event_ts', async () => {
+    const { createSlackEventGate } = require('./lib/slack-automation');
+    const g = createSlackEventGate();
+    const ev = { ts: '1.1', channel: 'C1' };
+    assert.strictEqual(g.claimEvent('message', ev, false), true);
+    assert.strictEqual(g.claimEvent('message', ev, false), false, 'redelivery dropped');
+    assert.strictEqual(g.claimEvent('app_mention', ev, false), true, 'app_mention is its own event');
+    assert.strictEqual(g.claimEvent('message', { ...ev, edited: { ts: '2.0' } }, true), true, 'an edit is a new event');
+    assert.strictEqual(g.claimEvent('message', { ...ev, edited: { ts: '2.0' } }, true), false, 'same edit redelivered dropped');
+    assert.strictEqual(g.claimEvent('message', { ...ev, edited: { ts: '3.0' } }, true), true, 'a later edit is new');
+    assert.strictEqual(g.claimEvent('reaction_added', { event_ts: '4.0', item: { channel: 'C1' } }, false), true);
+    assert.strictEqual(g.claimEvent('reaction_added', { event_ts: '4.0', item: { channel: 'C1' } }, false), false);
+    assert.strictEqual(g.claimWatchRoute(ev), true);
+    assert.strictEqual(g.claimWatchRoute(ev), false, 'second event of the same reply does not route again');
   });
 
   await test('slack automation: one watcher per room (oldest thread wins), routing stays stable', async () => {

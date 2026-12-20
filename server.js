@@ -9661,11 +9661,11 @@ server.listen(PORT, () => {
 
 
 const { evaluateConditions, replyMatchesAnyAutomation } = require('./lib/evaluate-conditions');
-const { findWatchingThreads, runSlackAutomations, routeWatchedSlackReply } = require('./lib/slack-automation');
+const { createSlackEventGate, findWatchingThreads, runSlackAutomations, routeWatchedSlackReply } = require('./lib/slack-automation');
 
 // ─── Slack automation listener ────────────────────────────────────────────────
 
-const _slackProcessed = new Map(); // key → expiresAt, for dedup
+const _slackGate = createSlackEventGate();
 connectionManager.on('slack_event', async ({ eventType, event, webClient, connId }) => {
   // ── Handle message subtypes: normalize message_changed, skip non-content subtypes ──
   let previousMessage = null;
@@ -9692,18 +9692,7 @@ connectionManager.on('slack_event', async ({ eventType, event, webClient, connId
 
   // Deduplicate: Slack may deliver the same event multiple times
   const isReaction = eventType === 'reaction_added';
-  const dedupKey = isReaction
-    ? `${event.event_ts}:${event.item?.channel}:${eventType}`
-    : isEdit
-      ? `${event.ts}:${event.channel}:edited:${event.edited?.ts || ''}`
-      : `${event.ts}:${event.channel}:${eventType}`;
-  const now = Date.now();
-  if (_slackProcessed.has(dedupKey)) return;
-  _slackProcessed.set(dedupKey, now + 120_000);
-  // Cleanup expired entries periodically
-  if (_slackProcessed.size > 500) {
-    for (const [k, exp] of _slackProcessed) { if (exp < now) _slackProcessed.delete(k); }
-  }
+  if (!_slackGate.claimEvent(eventType, event, isEdit)) return;
 
   try {
     const workspace = connectionManager.getSlackConnection(connId)?.workspaceDomain || getSetting('slack_workspace_name') || '';
@@ -9729,24 +9718,27 @@ connectionManager.on('slack_event', async ({ eventType, event, webClient, connId
       const watchers = findWatchingThreads(db, event.thread_ts);
       if (watchers.length > 0) {
         // Slack sends both message + app_mention for bot-mentioning replies (same ts):
-        // whichever arrives first routes the reply and runs the message automations.
-        const watchDedupKey = `watch:${event.ts}:${event.channel}`;
-        if (_slackProcessed.has(watchDedupKey)) return;
-        _slackProcessed.set(watchDedupKey, now + 120_000);
+        // whichever arrives first routes the reply into the watching threads; each
+        // event still runs the automations of its own type once (claimEvent above).
+        const route = _slackGate.claimWatchRoute(event);
 
         const slackConn = connectionManager.getSlackConnection(connId);
         const stoaBotUserId = slackConn?.botUserId || null;
         const isSelfMessage = (stoaBotUserId && event.user === stoaBotUserId);
         if (!isSelfMessage) {
           let senderName = event.user || 'unknown';
-          try {
-            const info = await webClient.users.info({ user: event.user });
-            senderName = info.user?.display_name || info.user?.real_name || event.user;
-          } catch {}
-          const messageAutos = db.prepare(
-            "SELECT * FROM automations WHERE enabled=1 AND trigger_type='slack' AND trigger_event='message' AND (connection_id IS NULL OR connection_id=?)"
-          ).all(connId || null);
-          await routeWatchedSlackReply(automationDeps, { watchers, automations: messageAutos, event, senderName, workspace });
+          if (route) {
+            try {
+              const info = await webClient.users.info({ user: event.user });
+              senderName = info.user?.display_name || info.user?.real_name || event.user;
+            } catch {}
+          }
+          const autosFor = (type) => db.prepare(
+            "SELECT * FROM automations WHERE enabled=1 AND trigger_type='slack' AND trigger_event=? AND (connection_id IS NULL OR connection_id=?)"
+          ).all(type, connId || null);
+          const eventAutos = autosFor(eventType);
+          const messageAutos = eventType === 'message' ? eventAutos : autosFor('message');
+          await routeWatchedSlackReply(automationDeps, { watchers, automations: eventAutos, broadcastAutomations: messageAutos, event, eventType, senderName, workspace, route });
         }
         return;
       }
