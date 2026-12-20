@@ -17170,7 +17170,7 @@ async function run() {
 
   // In-memory harness for lib/slack-automation.js: real SQL against a minimal
   // messages/automations schema, Slack API + message posting stubbed.
-  function _slackAutoHarness({ failRoom = null } = {}) {
+  function _slackAutoHarness({ failRoom = null, delayMs = 0 } = {}) {
     const Database = require('better-sqlite3');
     const db = new Database(':memory:');
     db.exec(`CREATE TABLE messages (id INTEGER PRIMARY KEY AUTOINCREMENT, room_id INTEGER, thread_id INTEGER, content TEXT,
@@ -17183,6 +17183,7 @@ async function run() {
       db,
       async handleHumanMessage(roomId, content, _a, _b, _c, _d, threadId, automation) {
         if (roomId === failRoom) throw new Error('room gone');
+        if (delayMs) await new Promise(r => setTimeout(r, delayMs));
         const id = db.prepare('INSERT INTO messages (room_id, thread_id, content, automation_id, automation_name, automation_provider) VALUES (?,?,?,?,?,?)')
           .run(roomId, threadId, content, automation?.id ?? null, automation?.name ?? null, automation?.provider ?? null).lastInsertRowid;
         posts.push({ id: Number(id), room: roomId, threadId, content, automation });
@@ -17193,11 +17194,12 @@ async function run() {
       log: (line, level) => { if (level === 'error') errors.push(line); },
     };
     const lib = require('./lib/slack-automation');
+    deps.roomThreads = lib.createSlackRoomThreads();
     const autos = (type = 'message') => db.prepare("SELECT * FROM automations WHERE enabled=1 AND trigger_type='slack' AND trigger_event=?").all(type);
     const logs = [];
     deps.log = (line, level) => { logs.push(line); if (level === 'error') errors.push(line); };
     return {
-      db, posts, broadcasts, errors, logs,
+      db, posts, broadcasts, errors, logs, lib, deps, autos,
       addAuto({ room, watch = false, conds = [], template = 'P {{slack_message_text}}', event = 'message' }) {
         const id = db.prepare('INSERT INTO automations (target_room_id, watch_reply, trigger_conditions, prompt_template, trigger_event) VALUES (?,?,?,?,?)')
           .run(room, watch ? 1 : 0, JSON.stringify(conds), template, event).lastInsertRowid;
@@ -17251,6 +17253,98 @@ async function run() {
     h.addAuto({ room: 70, watch: true });
     await h.runTop({ ts: '5.2', thread_ts: '5.0', channel: 'C1', user: 'U1', text: 'x' });
     assert.strictEqual(h.db.prepare('SELECT slack_thread_ts FROM messages WHERE id=?').get(h.posts[0].id).slack_thread_ts, '5.0');
+  });
+
+  await test('slack automation (#57): two automations of one room fired by one event post one root, agent triggered once', async () => {
+    const h = _slackAutoHarness({ delayMs: 5 });
+    const a1 = h.addAuto({ room: 68, watch: true, template: 'Review {{slack_message_text}}' });
+    const a2 = h.addAuto({ room: 68, watch: true, template: 'Review {{slack_message_text}}' });
+    const fired = await h.runTop({ ts: '9.1', channel: 'C1', user: 'U1', text: 'PR x' });
+    assert.deepStrictEqual(fired.sort(), [a1, a2].sort(), 'both automations count as fired');
+    assert.strictEqual(h.posts.length, 1, 'one handleHumanMessage call = one agent run');
+    assert.strictEqual(h.posts[0].threadId, null, 'it is a new root');
+    assert.strictEqual(h.posts[0].content, 'Review PR x', 'identical prompts appear once');
+    assert.deepStrictEqual(h.posts[0].automation, { id: a1, name: `auto-${a1} + auto-${a2}`, provider: 'slack' });
+    assert.strictEqual(h.db.prepare("SELECT COUNT(*) c FROM messages WHERE slack_thread_ts='9.1' AND room_id=68").get().c, 1, 'one watcher root');
+    for (const id of [a1, a2]) assert.strictEqual(h.db.prepare('SELECT run_count FROM automations WHERE id=?').get(id).run_count, 1);
+    assert.ok(h.logs.some(l => l.includes(`merged 2 automations (${a1},${a2})`)), 'merge is logged');
+  });
+
+  await test('slack automation (#57): different prompts are merged; watch_reply of any one makes the thread watch', async () => {
+    const h = _slackAutoHarness();
+    h.addAuto({ room: 68, watch: false, template: 'A {{slack_message_text}}' });
+    h.addAuto({ room: 68, watch: true, template: 'B {{slack_message_text}}' });
+    await h.runTop({ ts: '9.2', channel: 'C1', user: 'U1', text: 'go' });
+    assert.strictEqual(h.posts.length, 1);
+    assert.strictEqual(h.posts[0].content, 'A go\n\n---\n\nB go');
+    assert.strictEqual(h.db.prepare('SELECT slack_thread_ts FROM messages WHERE id=?').get(h.posts[0].id).slack_thread_ts, '9.2');
+  });
+
+  await test('slack automation (#57): automations of different rooms still get one thread each', async () => {
+    const h = _slackAutoHarness();
+    h.addAuto({ room: 68, watch: true });
+    h.addAuto({ room: 68, watch: true });
+    h.addAuto({ room: 4510, watch: true });
+    await h.runTop({ ts: '9.3', channel: 'C1', user: 'U1', text: 'go' });
+    assert.deepStrictEqual(h.posts.map(p => p.room).sort(), [4510, 68]);
+    assert.ok(h.posts.every(p => p.threadId === null), 'a root in each room');
+  });
+
+  await test('slack automation (#57): overlapping message + app_mention fires of one Slack message continue one thread per room', async () => {
+    const h = _slackAutoHarness({ delayMs: 10 });
+    h.addAuto({ room: 68, watch: false, event: 'message', template: 'M {{slack_message_text}}' });
+    h.addAuto({ room: 68, watch: true, event: 'mention', template: 'N {{slack_message_text}}' });
+    const ev = { ts: '9.4', channel: 'C1', user: 'U1', text: 'hi' };
+    await Promise.all([
+      h.runTop(ev),
+      h.lib.runSlackAutomations(h.deps, { automations: h.autos('mention'), event: ev, eventType: 'app_mention', workspace: 'acme' }),
+    ]);
+    assert.strictEqual(h.posts.length, 2, 'each event type posts its own automation');
+    const root = h.posts[0];
+    assert.strictEqual(root.threadId, null);
+    assert.strictEqual(h.posts[1].threadId, root.id, 'the second fire continues the first root instead of opening another');
+    assert.strictEqual(h.db.prepare('SELECT COUNT(*) c FROM messages WHERE room_id=68 AND thread_id IS NULL').get().c, 1, 'exactly one root in the room');
+    assert.strictEqual(h.db.prepare('SELECT slack_thread_ts FROM messages WHERE id=?').get(root.id).slack_thread_ts, '9.4',
+      'the watch_reply automation registers the shared root as watcher');
+    // A later reply in the Slack thread reaches that one thread.
+    assert.deepStrictEqual(h.lib.findWatchingThreads(h.db, '9.4').map(w => w.id), [root.id]);
+  });
+
+  await test('slack automation (#57): the same Slack ts in another channel or room is a different thread', async () => {
+    const h = _slackAutoHarness();
+    h.addAuto({ room: 68 });
+    await h.runTop({ ts: '9.5', channel: 'C1', user: 'U1', text: 'a' });
+    await h.runTop({ ts: '9.5', channel: 'C2', user: 'U1', text: 'b' });
+    assert.deepStrictEqual(h.posts.map(p => p.threadId), [null, null]);
+  });
+
+  await test('slack automation (#57): a failed fire does not block the next one; events without a ts still fire', async () => {
+    const h = _slackAutoHarness({ failRoom: 99 });
+    h.addAuto({ room: 99 });
+    await h.runTop({ ts: '9.6', channel: 'C1', user: 'U1', text: 'a' });
+    assert.strictEqual(h.errors.length, 1, 'the failure is logged');
+    h.db.prepare('UPDATE automations SET target_room_id=70').run();
+    await h.runTop({ ts: '9.6', channel: 'C1', user: 'U1', text: 'a' });
+    assert.strictEqual(h.posts.length, 1);
+    assert.strictEqual(h.posts[0].threadId, null, 'no stale root remembered from the failed fire');
+    await h.runTop({ channel: 'C1', user: 'U1', text: 'no ts' });
+    assert.strictEqual(h.posts.length, 2);
+  });
+
+  await test('slack automation (#57): createSlackRoomThreads serializes per key, remembers the root, expires idle entries', async () => {
+    const lib = require('./lib/slack-automation');
+    const rt = lib.createSlackRoomThreads({ ttlMs: 50, maxEntries: 1 });
+    const order = [];
+    const p1 = rt.withRoot('k', async (known) => { order.push(['a', known]); await new Promise(r => setTimeout(r, 10)); return 11; });
+    const p2 = rt.withRoot('k', async (known) => { order.push(['b', known]); return known; });
+    assert.deepStrictEqual(await Promise.all([p1, p2]), [11, 11]);
+    assert.deepStrictEqual(order, [['a', null], ['b', 11]], 'the second waits for and sees the first root');
+    await assert.rejects(rt.withRoot('k2', async () => { throw new Error('x'); }), /x/);
+    assert.strictEqual(await rt.withRoot('k2', async (known) => known), null, 'a rejected fire leaves no root');
+    await new Promise(r => setTimeout(r, 70));
+    assert.strictEqual(await rt.withRoot('k3', async () => 3), 3);
+    assert.strictEqual(rt.size(), 1, 'idle expired entries are pruned once past maxEntries');
+    assert.strictEqual(await rt.withRoot('k', async (known) => known), null, 'an expired entry starts fresh');
   });
 
   await test('slack automation (a): reply matching another room\'s automation fires it and still reaches the watcher', async () => {

@@ -1091,6 +1091,8 @@ Once at least one connection is active, click **+ new rule** to create a rule:
 
   A reply in a watched thread is also checked against your other Slack automations (*message*, and *app_mention* when the reply mentions the bot). A rule that matches and targets a **different** room runs there just like on a new message (`{{slack_thread_ts}}` is the thread root). With *Watch Replies* on for that rule, later replies in the Slack thread reach both rooms. Rules targeting a room that already watches the thread do not run again; the reply arrives there once, as a forwarded reply.
 
+  When several Slack automations that target the **same room** match one Slack message, that room gets a single Stoa thread: their prompts are combined into one message (identical prompts appear once), the message shows all their names, and the agent runs once. If any of them has *Watch Replies* on, that thread watches the Slack thread. Automations targeting other rooms still open a thread in each of those rooms.
+
   *Email:* Incoming emails whose `In-Reply-To` or `References` headers match a previously seen message in the same connection are routed to the existing Stoa thread. Only replies from the same sender as the original email are accepted; emails from a different sender create a new thread. This ensures the agent has full conversation context for multi-turn email exchanges.
 
   The agent does not automatically respond to follow-up messages unless its system prompt instructs it to. Default: off.
