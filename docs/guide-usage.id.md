@@ -1092,6 +1092,8 @@ Setelah minimal satu koneksi aktif, klik **+ new rule** untuk membuat aturan:
 
   Balasan di thread yang dipantau juga dicocokkan dengan automation Slack lainnya (*message*, serta *app_mention* bila balasan me-mention bot). Automation yang cocok dan menargetkan room **lain** dijalankan di sana seperti pada pesan baru (`{{slack_thread_ts}}` berisi root thread). Jika *Watch Replies* automation itu aktif, balasan berikutnya di thread Slack sampai ke kedua room. Automation yang menargetkan room yang sudah memantau thread itu tidak dijalankan lagi; balasan masuk ke sana sekali, sebagai balasan yang diteruskan.
 
+  Jika beberapa automation Slack yang menargetkan **room yang sama** cocok dengan satu pesan Slack, room itu hanya mendapat satu thread Stoa: prompt-nya digabung menjadi satu pesan (prompt yang identik cukup muncul sekali), pesan itu menampilkan semua nama automation-nya, dan agent berjalan sekali. Jika salah satunya mengaktifkan *Watch Replies*, thread itu memantau thread Slack tersebut. Automation yang menargetkan room lain tetap membuka thread di masing-masing room.
+
   *Email:* Email masuk yang header `In-Reply-To` atau `References`-nya cocok dengan pesan sebelumnya di koneksi yang sama akan diarahkan ke thread Stoa yang sudah ada. Hanya balasan dari pengirim yang sama dengan email awal yang diterima; email dari pengirim berbeda akan membuat thread baru. Ini memastikan agent punya konteks percakapan lengkap untuk pertukaran email multi-giliran.
 
   Agent tidak otomatis membalas pesan lanjutan kecuali system prompt menginstruksikannya. Default: nonaktif.
