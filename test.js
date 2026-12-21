@@ -25716,18 +25716,34 @@ async function run() {
   });
 
   // Claude model candidates scanned from the CLI binary (agent side, harness-session.js)
-  await test('extractClaudeModelIds — strict pattern: major-only and dated IDs kept, Bedrock suffix cut, codenames and run-ons dropped', () => {
+  await test('extractClaudeModelIds — strict pattern: major-only, dated and glued IDs kept, Bedrock suffix cut, codenames and run-ons dropped', () => {
     const { extractClaudeModelIds } = require('./harness-session');
     const text = [
       'anthropic.claude-opus-5-5-v1:0', 'us.anthropic.claude-sonnet-5-5-v1', '"claude-haiku-5-5"',
       'claude-fable-5-mythos-5', 'claude-opus-5', 'claude-sonnet-5,', 'claude-opus-4-20250514',
-      'claude-sonnet-4-5-20250929', 'x_claude-opus-9-9', 'claude-3-5-sonnet-20241022', 'claude-opus-4-1x',
+      'claude-sonnet-4-5-20250929', 'x_claude-opus-9-9', 'claude-3-5-sonnet-20241022', 'claude-opus-4-1x', 'claude-opus-4-2_x',
       'claude-opus-4-5-mythos', 'claude-opus-4-6-1', 'claude-opus-6-6[1m]',
+      'claude-mythos-5-2', 'us.anthropic.claude-mythos-5-1-v1:0', 'claude-mythos-preview', 'claude-mythos-6',
+      // CLI 2.1.353 packs strings back to back: a letter before, an uppercase letter after the ID.
+      'attached_pdf_by_pathclaude-mythos-5-3Claude Opus 4.5', 'May 2025claude-mythos-7January 2025',
     ].join('\0\x01');
     assert.deepStrictEqual([...extractClaudeModelIds(text)].sort(), [
-      'claude-haiku-5-5', 'claude-opus-4-20250514', 'claude-opus-5', 'claude-opus-5-5', 'claude-opus-6-6',
+      'claude-haiku-5-5', 'claude-mythos-5-1', 'claude-mythos-5-2', 'claude-mythos-5-3', 'claude-mythos-6', 'claude-mythos-7',
+      'claude-opus-4-20250514', 'claude-opus-5', 'claude-opus-5-5', 'claude-opus-6-6', 'claude-opus-9-9',
       'claude-sonnet-4-5-20250929', 'claude-sonnet-5', 'claude-sonnet-5-5',
     ]);
+  });
+
+  await test('claudeModelKey/claudeModelLabel — Mythos is a model family; codenames and the preview are not', () => {
+    const { claudeModelKey, claudeModelLabel } = require('./harness-session');
+    assert.strictEqual(claudeModelLabel('claude-mythos-5-2'), 'Mythos 5.2');
+    assert.strictEqual(claudeModelLabel('claude-mythos-5-1'), 'Mythos 5.1');
+    assert.strictEqual(claudeModelLabel('claude-mythos-6'), 'Mythos 6');
+    assert.deepStrictEqual(claudeModelKey('claude-mythos-5-2'), { base: 'claude-mythos-5-2', family: 'mythos', major: 5, minor: 2, ver: 502, date: null });
+    for (const id of ['claude-mythos-preview', 'claude-fable-5-mythos-5', 'claude-mythos', 'claude-mythos-5-2-preview']) {
+      assert.strictEqual(claudeModelKey(id), null, id);
+      assert.strictEqual(claudeModelLabel(id), null, id);
+    }
   });
 
   await test('rankClaudeModelIds — one per base (alias beats dated), newest first, capped', () => {

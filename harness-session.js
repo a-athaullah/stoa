@@ -73,9 +73,12 @@ function parseCodexModels(stdout) {
 // Strict pattern: family + major (+ minor) (+ date). The minor must not be followed by another digit,
 // so a legacy dated ID like claude-opus-4-20250514 parses as major 4 + date, never minor=20. The
 // tail lookahead drops codenames (claude-fable-5-mythos-5: "-" + two letters) and IDs that run on
-// into more digits or word characters; a Bedrock suffix (-v1) is cut off, keeping the base ID.
-const CLAUDE_MODEL_SCAN_RE = /\bclaude-(haiku|sonnet|opus|fable)-(\d{1,2})(?:-(\d{1,2})(?!\d))?(?:-(\d{8}))?(?![\w]|-[a-z]{2}|-\d)/g;
-const CLAUDE_MODEL_ID_RE = /^claude-(haiku|sonnet|opus|fable)-(\d{1,2})(?:-(\d{1,2}))?(?:-(\d{8}))?$/;
+// into more digits, lowercase letters or "_"; claude-mythos-preview has no version, so it never matches.
+// A Bedrock suffix (-v1) is cut off, keeping the base ID. No word boundary on either side: the bundled
+// CLI packs strings back to back, e.g. "...by_pathclaude-mythos-5-1Claude Opus 4.5" (CLI 2.1.353), so
+// a letter before "claude-" and an uppercase letter after the version are allowed.
+const CLAUDE_MODEL_SCAN_RE = /claude-(haiku|sonnet|opus|fable|mythos)-(\d{1,2})(?:-(\d{1,2})(?!\d))?(?:-(\d{8}))?(?![a-z0-9_]|-[a-z]{2}|-\d)/g;
+const CLAUDE_MODEL_ID_RE = /^claude-(haiku|sonnet|opus|fable|mythos)-(\d{1,2})(?:-(\d{1,2}))?(?:-(\d{8}))?$/;
 const CLAUDE_SCAN_CHUNK = 1 << 20;
 const CLAUDE_SCAN_OVERLAP = 64;
 const CLAUDE_SCAN_MAX_BYTES = 1 << 30;

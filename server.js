@@ -334,6 +334,7 @@ function sanitizeResultMeta(raw) {
 const DEFAULT_CONTEXT_WINDOW = 200000;
 const MODEL_CONTEXT_LIMITS = {
   'claude-opus-5-5': 200000, 'claude-opus-5': 200000, 'claude-sonnet-5-5': 200000, 'claude-sonnet-5': 200000,
+  'claude-mythos-5-2': 200000, 'claude-mythos-5-1': 200000,
   'claude-fable-5-2': 200000, 'claude-fable-5-1': 200000, 'claude-fable-5': 200000,
   'claude-opus-4-8': 200000, 'claude-opus-4-7': 200000, 'claude-opus-4-6': 200000,
   'claude-sonnet-4-6': 200000, 'claude-sonnet-4-5': 200000, 'claude-haiku-5-5': 200000, 'claude-haiku-4-5': 200000,
@@ -1132,6 +1133,8 @@ const ANTHROPIC_MODELS = [
   { value: 'claude-opus-5', label: 'Opus 5', vision: true, tools: true },
   { value: 'claude-sonnet-5-5', label: 'Sonnet 5.5', vision: true, tools: true },
   { value: 'claude-sonnet-5', label: 'Sonnet 5', vision: true, tools: true },
+  { value: 'claude-mythos-5-2', label: 'Mythos 5.2', vision: true, tools: true },
+  { value: 'claude-mythos-5-1', label: 'Mythos 5.1', vision: true, tools: true },
   { value: 'claude-fable-5-2', label: 'Fable 5.2', vision: true, tools: true },
   { value: 'claude-fable-5-1', label: 'Fable 5.1', vision: true, tools: true },
   { value: 'claude-fable-5', label: 'Fable 5', vision: true, tools: true },
