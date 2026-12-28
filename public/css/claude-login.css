@@ -1,0 +1,65 @@
+/* ── Claude sign-in dialog (claude-login.js) ─────────────────────────────────── */
+.cl-dialog {
+  width: min(460px, calc(100vw - 32px)); max-height: calc(100dvh - 48px); margin: auto; padding: 0; overflow: auto;
+  border: 1px solid var(--h-hairline); border-radius: 16px; background: var(--h-surface); color: var(--h-ink);
+  box-shadow: 0 26px 64px rgba(0,0,0,.36); font-family: var(--h-sans);
+}
+.cl-dialog::backdrop { background: rgba(18,12,7,.48); }
+.cl-dlg { padding: 20px 22px 18px; display: flex; flex-direction: column; gap: 12px; }
+.cl-dlg [hidden] { display: none !important; }
+.cl-dlg-title { margin: 0; font-family: var(--h-serif); font-weight: 400; font-size: 20px; overflow-wrap: anywhere; }
+.cl-dlg-sub { margin: -6px 0 0; font-size: 13px; color: var(--h-ink-faint); overflow-wrap: anywhere; }
+.cl-dlg-status { margin: 0; font-size: 13.5px; line-height: 1.5; color: var(--h-ink-mute); }
+.cl-dlg-status.is-done { color: var(--h-ink); }
+.cl-dlg-error { margin: 0; padding: 1px 0 1px 10px; border-left: 2px solid var(--h-red); font-size: 12.5px; line-height: 1.5; color: var(--h-red); overflow-wrap: anywhere; }
+.cl-dlg-link {
+  align-self: flex-start; display: inline-flex; align-items: center; min-height: 36px; padding: 0 16px;
+  border: 1px solid var(--h-hairline); border-radius: 999px; background: var(--h-surface-hi);
+  color: var(--h-ink); font-size: 13px; text-decoration: none;
+}
+.cl-dlg-link::after { content: '↗'; margin-left: 7px; color: var(--h-ink-faint); }
+.cl-dlg-link:hover { background: var(--h-hover); }
+.cl-dlg-form { display: flex; flex-direction: column; gap: 6px; margin: 0; }
+.cl-dlg-label { font-size: 12px; color: var(--h-ink-mute); }
+.cl-dlg-code-row { display: flex; gap: 8px; }
+.cl-dlg-code {
+  flex: 1 1 auto; min-width: 0; height: 36px; box-sizing: border-box; padding: 0 12px;
+  border: 1px solid var(--h-hairline); border-radius: 8px; background: var(--h-bg); color: var(--h-ink);
+  font-family: ui-monospace, Menlo, monospace; font-size: 13px;
+}
+.cl-dlg-code:disabled { opacity: .6; }
+.cl-dlg-submit { flex: 0 0 auto; display: inline-grid; }
+.cl-dlg-submit::after { content: 'Checking…'; visibility: hidden; height: 0; }
+.cl-dlg-actions { display: flex; justify-content: flex-end; flex-wrap: wrap; gap: 8px; padding-top: 4px; }
+.cl-dlg-actions button[data-ghost] { display: inline-grid; }
+.cl-dlg-actions button[data-ghost]::after { content: attr(data-ghost); visibility: hidden; height: 0; }
+.cl-danger { background: var(--h-red); color: var(--h-bg); }
+.cl-dialog :is(a, button, input):focus-visible { outline: 2px solid var(--h-accent); outline-offset: 2px; }
+.cl-pick-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 6px; }
+.cl-pick {
+  width: 100%; display: flex; flex-direction: column; align-items: flex-start; gap: 2px; text-align: left;
+  padding: 10px 14px; border: 1px solid var(--h-hair-soft); border-radius: 10px; background: var(--h-surface-hi);
+  color: var(--h-ink); font: 13.5px var(--h-sans); cursor: pointer;
+}
+.cl-pick:hover { border-color: var(--h-ink-faint); }
+.cl-pick-name { overflow-wrap: anywhere; }
+.cl-pick-labels { font-size: 12px; color: var(--h-ink-faint); overflow-wrap: anywhere; }
+@media (max-width: 560px) {
+  .cl-dlg { padding: 16px 16px 14px; }
+  .cl-dlg-code-row { flex-direction: column; }
+  .cl-dlg-submit { align-self: flex-end; }
+}
+
+/* "Sign in again" under a run that failed on an expired Claude login */
+.cl-auth-action {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; margin-top: 8px;
+  padding: 8px 10px 8px 12px; border-left: 2px solid var(--h-amber-soft); border-radius: 0 8px 8px 0;
+  background: color-mix(in srgb, var(--h-amber-soft) 10%, transparent);
+}
+.cl-auth-text { font-size: 12.5px; color: var(--h-ink-mute); overflow-wrap: anywhere; min-width: 0; }
+.cl-auth-btn {
+  min-height: 30px; padding: 0 14px; border: 1px solid var(--h-hairline); border-radius: 999px;
+  background: var(--h-surface); color: var(--h-ink); font: 500 12.5px var(--h-sans); cursor: pointer;
+}
+.cl-auth-btn:hover { background: var(--h-hover); }
+.cl-auth-btn:focus-visible { outline: 2px solid var(--h-accent); outline-offset: 2px; }

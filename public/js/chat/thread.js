@@ -979,6 +979,8 @@ function appendThreadMessage(m, container) {
   if (resultChip) bubble.appendChild(resultChip);
   const errorDetail = buildRunErrorDetail(m.result_meta);
   if (errorDetail) bubble.appendChild(errorDetail);
+  const authAction = typeof buildClaudeAuthAction === 'function' ? buildClaudeAuthAction(m.result_meta, m.room_id) : null;
+  if (authAction) bubble.appendChild(authAction);
 
   const actions = document.createElement('div');
   actions.className = 'h-msg-actions';
