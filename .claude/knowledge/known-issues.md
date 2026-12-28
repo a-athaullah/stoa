@@ -328,6 +328,11 @@ Reasoning models on `openai_chat` platforms (Venice, Gemini/DeepSeek/OpenRouter-
 
 ## Design Constraints
 
+### Claude profile `default` = CLAUDE_CONFIG_DIR unset, never `~/.claude` spelled out
+**Decision (task #59):** the default profile adds nothing to the session env. **Why:** Claude Code's macOS Keychain entry name hashes the `CLAUDE_CONFIG_DIR` string, so an explicit `~/.claude` reads/writes a different entry than an unset variable (verified with a logging `security` shim, 2026-12-28) — the agent would look logged out, or a login would be written next to the real one. Same reason the stored profile dir is canonical NFC and always passed as that exact string. Do not "normalize" default into a path.
+
+---
+
 ### 0. max_concurrent > 1 — No Workdir File Lock
 **Decision:** When `max_concurrent` is raised above 1 (default: 1), threads in different Stoa threads but the same workdir can run git or edit files simultaneously. No file lock or coordination is added.
 

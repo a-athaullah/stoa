@@ -16,7 +16,8 @@ CREATE TABLE actors (
   avatar_color TEXT,
   avatar_symbol TEXT,
   available_models TEXT,           -- JSON array
-  created_at TEXT
+  created_at TEXT,
+  claude_profile TEXT              -- Claude profile name (task #59), NULL = machine default login
 );
 ```
 
@@ -132,12 +133,15 @@ CREATE TABLE ai_sessions (
   context_tokens_used INTEGER DEFAULT 0,
   compact_failure_cooldown_until TEXT,
   compact_failure_error TEXT,
-  process_generation TEXT
+  process_generation TEXT,
+  harness TEXT NOT NULL DEFAULT 'claude',
+  claude_profile TEXT NOT NULL DEFAULT 'default'  -- profile the session id was created under (task #59)
 );
 ```
 
 **Key points:**
 - Sessions persist across server restarts
+- `claude_profile` ≠ the run's effective profile → the trigger sends `claude_session_id: null` (fresh session), the row is NOT deleted; `agent_complete` overwrites id + profile with the profile the agent echoed (missing = `default`)
 - One session per (participant_id, thread_id) tuple (+ sub_agent_id if sub-agent)
 - `thread_id=0` → legacy room-level session; non-zero → thread-specific
 - Unique indexes: `(participant_id, thread_id) WHERE sub_agent_id IS NULL`, `(participant_id, sub_agent_id, thread_id) WHERE sub_agent_id IS NOT NULL`
@@ -182,6 +186,7 @@ Skills library (migrations/20261027-skills-library.sql; replaced `agent_skills`,
 Harness Accounts & Limits (migration `20261030-harness-accounts.sql`, `lib/harness-accounts.js`).
 
 - `harness_account_snapshots` — `machine_id` PK (16 hex, computed by stoa.js from hostname + OS user + Claude config dir + Codex home), `hostname`, `platform`, `payload` (server-validated JSON `{ claude, codex }`, never tokens), `probed_at` (server time of the last accepted snapshot; NULL when the row was created by a session `harness_rate_limits` before any probe), `updated_at`.
+- `payload.claude_profiles` (task #59): `[{ name, config_dir (with ~), status: ok|missing|invalid, claude }]`, max 10; absent = the machine's agent does not report profiles (list unknown); `payload.claude_profiles_error` when the agent's registry is unreadable.
 - `agent_machines` — `actor_id` PK FK → `actors(id)` ON DELETE CASCADE, `machine_id`, `seen_at`. Written on `agent_connect` (`machine`) and on every accepted snapshot. A machine with no rows here is not listed.
 
 ---
@@ -192,6 +197,7 @@ Harness Accounts & Limits (migration `20261030-harness-accounts.sql`, `lib/harne
 
 ### sub_agents (migration-only)
 - Created by `migrations/20260831-sub-agent-definitions.sql`; every later column is an ALTER migration and is **not** in `schema.sqlite.sql` (a baseline column would break the ALTER on a fresh clone).
+- `claude_profile TEXT` (`20261228-claude-profiles.sql`) — NULL = inherit the parent agent's profile, `'default'` = force the machine's default login, else a profile name of the parent's machine. Only used when the effective harness is claude (kept but ignored after a harness change). See architecture.md "Claude Profiles".
 - `model_platform_id TEXT` (`20261115-sub-agent-model-platform.sql`) — AI platform id (as `rooms.model_config.platform_id`) serving the sub-agent's non-Claude `model` on the claude harness; NULL for a harness / Claude model. Rules and run behavior: architecture.md "Sub-Agent Model on an AI Platform".
 
 ## Automation Tables
