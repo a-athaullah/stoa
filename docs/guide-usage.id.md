@@ -708,7 +708,7 @@ Code sign-in tidak pernah disimpan di database, log, atau broadcast — langsung
 
 - Maks **10 profil per mesin**.
 - Setiap profil memiliki **pengaturan sendiri, `CLAUDE.md`, skills, MCP server, dan riwayat sesi** — tidak ada yang disalin dari profil default. Folder `~/.claude` profil default tidak pernah disentuh profil lain.
-- **Remove profile** hanya tersedia untuk profil bernama (bukan default). Ditolak selama masih ada agent atau sub-agent yang dikonfigurasi memakai profil itu — UI menampilkan siapa saja yang memakainya. Menghapus profil hanya menghapus entri registry-nya — folder dan login tidak tersentuh.
+- **Remove profile** hanya tersedia untuk profil bernama (bukan default). Ditolak selama masih ada agent, sub-agent, atau room yang dikonfigurasi memakai profil itu — UI menampilkan siapa saja yang memakainya, termasuk nama room untuk pilihan di level room. Menghapus profil hanya menghapus entri registry-nya — folder dan login tidak tersentuh.
 - Profil yang hilang, foldernya tidak valid, atau belum login akan menyebabkan run gagal dengan pesan error yang jelas menyebut profil dan mesin. Stoa **tidak pernah diam-diam beralih** ke akun default.
 
 **Memilih profil per agent:**
@@ -718,6 +718,20 @@ Di **Settings > AI Agent → kartu Agent**, dropdown **Claude profile** muncul d
 **Memilih profil per sub-agent:**
 
 Di editor sub-agent, dropdown **Claude profile** yang sama tersedia dengan opsi tambahan `inherit (<profil parent>)` (default). Pilih `default` untuk memaksa login default mesin meski parent menggunakan profil bernama; pilih profil bernama untuk menjalankan sub-agent ini dengan akun tertentu.
+
+**Memilih profil per room:**
+
+Buka **popover Participants** dari sidebar room. Di bawah setiap peserta AI pada harness Claude, muncul select **Claude profile** ringkas: `inherit (<profil agent>)`, `default`, atau profil bernama. Nilai di level room ini menggantikan pengaturan agent itu sendiri — hanya untuk room tersebut.
+
+- `inherit` (default) — menggunakan pengaturan profil agent itu sendiri.
+- `default` — memaksa login default mesin untuk agent ini di room ini, meski agent memiliki profil bernama.
+- Profil bernama — menjalankan agent ini dengan akun tersebut hanya di room ini.
+
+Nama yang tersimpan tapi sudah tidak ada di mesin ditampilkan sebagai `<nama> (missing)`. Select juga ditampilkan untuk agent non-Claude bila ada nilai room yang tersimpan, agar bisa dihapus. Select dinonaktifkan saat menyimpan; jika error, nilai sebelumnya dikembalikan dan error ditampilkan sebagai toast.
+
+Petunjuk di popover: pengaturan ini hanya berlaku di room ini; mengubahnya akan memulai sesi baru di sini; sub-agent dengan `inherit` akan mengikuti pengaturan room ini.
+
+**Urutan prioritas profil efektif:** nilai eksplisit sub-agent → nilai room dari agent induk → nilai agent itu sendiri → default mesin. Saat mencantumkan profil sub-agent tanpa konteks room (misalnya di editor sub-agent), ditampilkan "without a room setting" alih-alih nilai efektif yang sudah diselesaikan.
 
 ### Kesehatan Sesi Login
 
@@ -1929,7 +1943,7 @@ Semua angka bersifat read-only dan diperbarui setiap kali kamu membuka ulang tab
 
 Satu kartu ditampilkan per mesin (bukan per agent). Tiap kartu memperlihatkan hostname, platform (macOS, Linux, Windows), dan status online/offline.
 
-**Profil Claude** — di dalam kartu mesin, satu kartu profil ditampilkan untuk setiap profil Claude (default ditambah profil bernama). Setiap kartu profil menampilkan nama profil, email yang login, organisasi, plan, metode autentikasi, dan agent atau sub-agent mana yang menggunakannya. Di bawahnya, meter limit penggunaan menampilkan label (misalnya "5-hour session" atau "Weekly"), persentase terpakai, bar, dan sisa waktu hingga reset. Bar netral di bawah 70%, kuning dari 70–89%, dan merah pada 90% ke atas; jika Anthropic menandai window dengan peringatan, bar minimal kuning berapa pun persentasenya; jika window sudah habis, bar merah berapa pun persentasenya. Saat limit tercapai, muncul catatan "Limit reached · resets HH:MM" (tooltip menampilkan waktu lengkap). Jika extra usage berlaku, panel menampilkan "Extra usage in use" atau "Extra usage off" (alasan di tooltip). Setiap kartu profil memiliki tombol **Sign in**, **Sign in again**, atau **Sign out** (dengan konfirmasi) dan **Remove profile**. Sign in dan sign out untuk profil default berfungsi dengan agent online mana pun; mengelola profil bernama (Add / Remove) membutuhkan agent yang lebih baru yang mendukung profil Claude. Tombol **Add Claude profile** muncul di bagian bawah bagian Claude.
+**Profil Claude** — di dalam kartu mesin, satu kartu profil ditampilkan untuk setiap profil Claude (default ditambah profil bernama). Setiap kartu profil menampilkan nama profil, email yang login, organisasi, plan, metode autentikasi, dan agent, sub-agent, atau room mana yang menggunakannya. Di bawahnya, meter limit penggunaan menampilkan label (misalnya "5-hour session" atau "Weekly"), persentase terpakai, bar, dan sisa waktu hingga reset. Bar netral di bawah 70%, kuning dari 70–89%, dan merah pada 90% ke atas; jika Anthropic menandai window dengan peringatan, bar minimal kuning berapa pun persentasenya; jika window sudah habis, bar merah berapa pun persentasenya. Saat limit tercapai, muncul catatan "Limit reached · resets HH:MM" (tooltip menampilkan waktu lengkap). Jika extra usage berlaku, panel menampilkan "Extra usage in use" atau "Extra usage off" (alasan di tooltip). Setiap kartu profil memiliki tombol **Sign in**, **Sign in again**, atau **Sign out** (dengan konfirmasi) dan **Remove profile**. Sign in dan sign out untuk profil default berfungsi dengan agent online mana pun; mengelola profil bernama (Add / Remove) membutuhkan agent yang lebih baru yang mendukung profil Claude. Tombol **Add Claude profile** muncul di bagian bawah bagian Claude.
 
 **Codex** — satu panel menampilkan akun dan limit Codex berdampingan dengan Claude (ditumpuk di mobile). Tidak terpengaruh oleh profil Claude.
 
