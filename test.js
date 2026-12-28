@@ -40372,7 +40372,7 @@ async function run() {
       const asked = waitForWsMessage(A.ws, x => x.type === 'reauth_request' && x.profile === 'gmail', 3000);
       humanSend(roomA, '/reauth @cpsub');
       const m = await asked;
-      const told = waitForWsMessage(human, x => x.type === 'message_new' && x.message?.room_id === roomA && /"gmail".*: sign-in cancelled$/.test(x.message.content || ''), 3000);
+      const told = waitForWsMessage(human, x => x.type === 'message_new' && x.message?.room_id === roomA && /"gmail".*: sign-in cancelled · reauth$/.test(x.message.content || ''), 3000);
       const cancelled = await req('DELETE', `/api/claude-login/${m.login_id}`);
       assert.strictEqual(cancelled.status, 200);
       assert.strictEqual((await told).message.state, 'system_event', 'the room hears that its sign-in was cancelled');
