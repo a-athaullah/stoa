@@ -675,18 +675,48 @@ Both settings are on the **Server** page, **configuration** card, below **concur
 
 ### Agent Re-authentication
 
-If an agent's Claude credentials expire, it will reply with "Not logged in · Please run `/reauth`". You can re-authenticate the agent remotely from Stoa without touching the agent's machine:
+If a Claude run ends with an authentication error, the error bubble shows a **"Sign in again"** button — click it to open the sign-in dialog directly from the failed message.
 
-1. In a room with **exactly one AI agent**, type `/reauth`
-2. A clickable link appears in chat — open it on any device and authorize with your Anthropic account
-3. After authorizing, the browser shows a code — paste it in chat as `REAUTH:<code>`
-4. A confirmation bubble appears and the agent resumes normally
+You can also trigger sign-in manually from any room:
 
-To sign out the agent's Claude account (e.g., to switch accounts or test the re-auth flow), type `/logout` in the same single-agent room.
+1. Type `/reauth` (optionally add `@Label` to target a specific agent or sub-agent: `/reauth @Label`).
+2. If the room has more than one Claude agent or sub-agent running different profiles, Stoa shows a **target picker** — select the one you want to sign in.
+3. A clickable authorization link appears in chat. Open it on any device and authorize with your Anthropic account.
+4. After authorizing, the browser shows a code — paste it in chat as `REAUTH:<code>`. If multiple logins are waiting in the room, use `REAUTH:<profile>:<code>` to route it to the correct one.
+5. A confirmation bubble appears and the agent resumes normally.
 
-**Switching accounts after a usage limit:** when a Claude run stops with "You've hit your … limit", Stoa closes that Claude process. After you sign in to another account, just send the next message: it continues the same session on the new login, with no agent restart.
+**Sign out:** type `/logout` (optionally `@Label`) in any room to sign out that agent's current Claude profile from the agent machine. `/logout` runs on the agent machine — it removes the account from the agent, not from your browser.
 
-> Both commands are restricted to rooms with exactly one AI agent, because Claude credentials are machine-global — re-authenticating affects all agents on that machine.
+**Switching accounts after a usage limit:** when a Claude run stops with a usage limit error, sign in to another account via **Accounts & limits** or the **Sign in again** button on the failed message, then send your next message — it continues the same session on the new login with no restart.
+
+The sign-in code is never stored in the database, logs, or broadcasts — it goes directly to the CLI's standard input.
+
+### Claude Profiles
+
+A **Claude profile** lets you configure multiple Claude accounts on one machine — for example, a personal account and a work account — and assign each agent or sub-agent to its own account.
+
+**Adding a profile:**
+
+1. Open **Settings > Usage > Accounts & limits**.
+2. On a machine card, click **Add profile**.
+3. Enter a **profile name** (letters, digits, hyphens, underscores; must start with a letter or digit; max 32 characters).
+4. Optionally enter a **folder path** where this profile's settings are stored. The folder must be inside your home directory, not inside or above the default `~/.claude` folder. If you leave it blank, `~/.claude-<name>` is used. An existing non-empty folder must already look like a Claude config directory.
+5. Click **Add**, then sign in to the new profile.
+
+**Profile rules:**
+
+- Max **10 profiles per machine**.
+- Each profile has its **own settings, `CLAUDE.md`, skills, MCP servers, and session history** — nothing is copied from the default profile. The default profile's `~/.claude` folder is never touched by another profile.
+- Removing a profile deletes only its registry entry — the folder and login are untouched.
+- A profile that is missing, has an invalid folder, or is not logged in causes the run to fail with a clear error message naming the profile and machine. Stoa **never silently falls back** to the default account.
+
+**Choosing a profile per agent:**
+
+In **Settings > AI Agent → Agent card**, a **Claude profile** dropdown appears next to the Harness field (Claude harness only). The dropdown lists `default` and each named profile on the agent's machine. A stored profile that no longer exists shows as `<name> (missing)`. A note below the dropdown explains that changing the profile starts a new session.
+
+**Choosing a profile per sub-agent:**
+
+In the sub-agent editor, the same **Claude profile** dropdown is available with an additional `inherit (<parent profile>)` option (the default). Choose `default` to force the machine's default login even when the parent uses a named profile; choose a named profile to run this sub-agent under a specific account.
 
 ### Login Session Health
 
@@ -1896,7 +1926,13 @@ All figures are read-only and refresh whenever you reopen the tab or change the 
 
 **Accounts & limits** — open this sub-tab from **Settings > Usage** (beside Overview) to see which Claude and Codex accounts each of your machines is signed in to, and how much of the plan limits has been consumed.
 
-One card is shown per machine (not per agent). Each card displays the hostname, platform (macOS, Linux, Windows), and online/offline status. Inside, two panels show Claude and Codex side by side (stacked on mobile). Each panel shows the signed-in email, organization, plan, and authentication method. Below those, usage-limit meters display a label (for example "5-hour session" or "Weekly"), the percentage used, a bar, and the time remaining until reset. The bar is neutral below 70%, amber from 70–89%, and red at 90% and above; if Anthropic marks a window with a warning, the bar is at minimum amber regardless of the percentage; if a window has been exhausted, the bar is red regardless of the percentage. When a limit is reached, a "Limit reached · resets HH:MM" note appears (tooltip shows the full timestamp). If extra usage applies, the panel shows "Extra usage in use" or "Extra usage off" (reason in tooltip). A **Tightest limit** line in the sub-tab header summarises the most constrained window across all machines: exhausted windows rank first, then warned windows, then by percentage. Agents running on that machine are listed at the bottom of the card with their 7-day token and turn totals.
+One card is shown per machine (not per agent). Each card displays the hostname, platform (macOS, Linux, Windows), and online/offline status.
+
+**Claude profiles** — inside the machine card, one profile card is shown for each Claude profile (default plus any named profiles). Each profile card shows the profile name, signed-in email, organization, plan, authentication method, and which agents and sub-agents are using that profile. Below those, usage-limit meters display a label (for example "5-hour session" or "Weekly"), the percentage used, a bar, and the time remaining until reset. The bar is neutral below 70%, amber from 70–89%, and red at 90% and above; if Anthropic marks a window with a warning, the bar is at minimum amber regardless of the percentage; if a window has been exhausted, the bar is red regardless of the percentage. When a limit is reached, a "Limit reached · resets HH:MM" note appears (tooltip shows the full timestamp). If extra usage applies, the panel shows "Extra usage in use" or "Extra usage off" (reason in tooltip). Each profile card has **Sign in**, **Sign in again**, or **Sign out** (with confirmation) and **Remove profile** buttons. Sign in and sign out for the default profile work with any online agent; managing named profiles (Add / Remove) requires a newer agent on that machine that supports Claude profiles. An **Add profile** button appears at the bottom of the Claude section.
+
+**Codex** — a single panel shows Codex account and limits side by side with Claude (stacked on mobile). It is unaffected by Claude profiles.
+
+A **Tightest limit** line in the sub-tab header summarises the most constrained window across all machines: exhausted windows rank first, then warned windows, then by percentage. Agents running on that machine are listed at the bottom of the machine card with their 7-day token and turn totals.
 
 If any machines are signed in to different Claude or Codex accounts, a notice at the top of the tab lists which machine uses which account.
 
