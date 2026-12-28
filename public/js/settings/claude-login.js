@@ -96,6 +96,16 @@ function clStore(login) {
   }
 }
 
+// An HTTP answer is a snapshot that can arrive after a newer WS update for the same login (the sign-in link
+// can beat the POST response). States only move forward, so the one further along wins. → the login to show.
+const CL_RANK = { starting: 0, url: 1, verifying: 2 };
+function clStoreSnapshot(login) {
+  const cur = clState.logins.get(login.id);
+  if (cur && (CL_RANK[cur.state] ?? 3) > (CL_RANK[login.state] ?? 3)) return cur;
+  clStore(login);
+  return login;
+}
+
 // ── Dialog shell ─────────────────────────────────────────────────────────────
 function clDialog() {
   if (clState.dlg) return clState.dlg;
@@ -245,8 +255,8 @@ async function clStartLogin(target) {
   const body = { machine_id: t.machine_id, profile: t.profile };
   if (t.room_id) body.room_id = t.room_id;
   const res = await clRequest('POST', '/api/claude-login', body);
-  const login = res.ok ? clNormalize(res.data) : null;
-  if (login) { clStore(login); if (typeof uaRenderIfVisible === 'function') uaRenderIfVisible(); }
+  let login = res.ok ? clNormalize(res.data) : null;
+  if (login) { login = clStoreSnapshot(login); if (typeof uaRenderIfVisible === 'function') uaRenderIfVisible(); }
   if (seq !== clState.seq || clState.view !== view) return;
   if (!login) {
     clSyncLoginView(view, { profile: t.profile, hostname: t.hostname, state: 'failed', error: res.ok ? 'Unexpected response from the server.' : res.error });
@@ -413,19 +423,21 @@ function clHandleChoose(msg) {
 }
 
 async function clResync() {
+  // Only logins known before the request can be missing from its answer; one started meanwhile is not over.
+  const before = new Set(clState.logins.keys());
   const res = await clRequest('GET', '/api/claude-login');
   if (!res.ok) return;
   const list = Array.isArray(res.data) ? res.data : Array.isArray(res.data?.logins) ? res.data.logins : [];
   const seen = new Set();
   list.forEach(raw => {
-    const l = clNormalize(raw);
-    if (!l) return;
-    seen.add(l.id);
-    clStore(l);
+    const snap = clNormalize(raw);
+    if (!snap) return;
+    seen.add(snap.id);
+    const l = clStoreSnapshot(snap);
     if (clState.openId === l.id && clState.view?.kind === 'login') clSyncLoginView(clState.view, l);
   });
   for (const [id, l] of clState.logins) {
-    if (seen.has(id) || !CL_ACTIVE.has(l.state)) continue;
+    if (seen.has(id) || !before.has(id) || !CL_ACTIVE.has(l.state)) continue;
     l.state = 'failed';
     l.error = l.error || 'The sign-in ended while Stoa was disconnected.';
     clStore(l);

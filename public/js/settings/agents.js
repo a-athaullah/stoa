@@ -75,6 +75,15 @@ function _cpSyncActor(actorId, patch) {
   apply(allActors);
 }
 
+function _cpInheritText(actor) {
+  return `inherit (${_cpLabel(actor.claude_profile, _cpNames(actor))})`;
+}
+
+// A sub-agent editor left open keeps its unsaved choice; only the text of its inherit option follows the parent.
+function _cpRelabelInherit(root, actor) {
+  root?.querySelectorAll('select[name="subagent-claude-profile"] option[value=""]').forEach(o => { o.textContent = _cpInheritText(actor); });
+}
+
 function _harnessHint(actor) {
   if (!actor.online) return null;
   const cur = actor.adapter || 'claude';
@@ -1472,6 +1481,7 @@ function buildAgentSettingsCard(actor) {
       const saved = data.claude_profile !== undefined ? data.claude_profile : val;
       actor.claude_profile = saved;
       _cpSyncActor(actor.id, { claude_profile: saved });
+      _cpRelabelInherit(document.getElementById(`s-sa-form-${actor.id}`), actor);
       fillCpSel();
       showToast(`${actor.name} now uses Claude profile ${saved || 'default'}. Its next run starts a new session.`);
     } catch { showToast('Failed to change Claude profile', { error: true }); fillCpSel(); }
@@ -1690,7 +1700,7 @@ function buildSubAgentsSection(actor) {
     const harnField = saMakeField('harness', harnSel, 'override parent harness for this worker');
     const cpSel = document.createElement('select'); cpSel.name = 'subagent-claude-profile'; cpSel.style.cssText = 'padding:8px 12px;border-radius:8px;height:36px;box-sizing:border-box;background:var(--h-surface);border:1px solid var(--h-hair-soft);font-family:var(--h-sans);font-size:13px;color:var(--h-ink);outline:none;width:100%;cursor:pointer';
     cpSel.setAttribute('aria-label', 'Claude profile');
-    _cpFillSelect(cpSel, actor, existing?.claude_profile || '', [['', `inherit (${_cpLabel(actor.claude_profile, _cpNames(actor))})`], ['default', 'default']]);
+    _cpFillSelect(cpSel, actor, existing?.claude_profile || '', [['', _cpInheritText(actor)], ['default', 'default']]);
     const cpField = saMakeField('Claude profile', cpSel, _cpHintText(actor, 'which Claude login this worker uses — changing it starts a new session.'));
     const cpVisible = () => (selectedHarness || parentHarness) === 'claude';
     const syncCpField = () => { cpField.style.display = cpVisible() ? 'flex' : 'none'; };

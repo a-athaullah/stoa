@@ -9594,6 +9594,7 @@ async function handleClaudeProfileRoutes(req, res, url) {
     }
     const r = startClaudeLogin(t.machineId, t.profile, roomId);
     if (r.error) return json(res, { error: r.error }, r.status);
+    if (r.status === 201 && roomId) reauthBubble(roomId, claudeLoginStarted(r.login));
     return json(res, r.login, r.status);
   }
 
@@ -9715,6 +9716,10 @@ function roomClaudeTargets(roomId, label = null) {
   return [...targets.values()];
 }
 
+function claudeLoginStarted(login) {
+  return `Claude profile "${login.profile}" on ${login.hostname || 'the agent machine'}: sign-in started`;
+}
+
 function claudeLoginOutcome(login) {
   const where = `Claude profile "${login.profile}" on ${login.hostname || 'the agent machine'}`;
   if (login.state === 'done') return `${where}: signed in`;
@@ -9740,7 +9745,7 @@ async function handleClaudeRoomCommand(roomId, action, label) {
   if (action === 'reauth') {
     const r = startClaudeLogin(t.machine_id, t.profile, roomId);
     if (r.error) { broadcast(roomId, { type: 'system_event', status: `/reauth: ${r.error}` }); return; }
-    if (r.status === 201) reauthBubble(roomId, `${where}: sign-in started`);
+    if (r.status === 201) reauthBubble(roomId, claudeLoginStarted(r.login));
     else broadcast(roomId, { type: 'system_event', status: `${where}: a sign-in is already running. Paste its code as REAUTH:<code>.` });
     return;
   }

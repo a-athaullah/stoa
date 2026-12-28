@@ -23357,6 +23357,17 @@ async function run() {
     assert.strictEqual(route({ error: 'label conflicts with an actor name', code: 'label_actor_name' }), JSON.stringify({ inline: '"Scout" is an agent name — pick something else' }));
     assert.strictEqual(route({ error: 'label "Scout" already exists' }), JSON.stringify({ toast: 'label "Scout" already exists' }), 'no code (older server) → toast, the text is not parsed');
     assert.strictEqual(route({}), JSON.stringify({ toast: 'failed to save' }));
+
+    // An open sub-agent editor: the inherit option follows the parent's Claude profile, the choice stays.
+    const opt = { value: '', textContent: 'inherit (default)' };
+    let asked = '';
+    const form = { querySelectorAll: s => { asked = s; return [opt]; } };
+    ctx._cpRelabelInherit(form, { claude_profile: 'work', claude_profiles: ['work'] });
+    assert.strictEqual(opt.textContent, 'inherit (work)');
+    assert.strictEqual(asked, 'select[name="subagent-claude-profile"] option[value=""]');
+    ctx._cpRelabelInherit(form, { claude_profile: 'gone', claude_profiles: ['work'] });
+    assert.strictEqual(opt.textContent, 'inherit (gone (missing))');
+    ctx._cpRelabelInherit(null, { claude_profile: 'work' });
   });
 
   await test('platform form — api format select: defaults to anthropic, sends api_format for custom platforms only, prefills on edit', async () => {
@@ -25117,6 +25128,44 @@ async function run() {
     assert.strictEqual(norm({ login: { id: 'a1', state: 'url', url: 'https://claude.ai:8443/oauth' } }).url, null, 'a login update with a port never yields a link');
     assert.strictEqual(norm({ login: { id: 'a1', state: 'url', url: 'https://claude.ai/oauth' } }).url, 'https://claude.ai/oauth', 'broadcast shape { login } is read');
 
+    // The WS update with the link can beat the POST response: the older `starting` snapshot must not win.
+    const loginMsg = (state, extra = {}) => ({ login: { id: 'race1', machine_id: 'm1', hostname: 'h', profile: 'qiscus', state, url: null, error: null, room_id: null, ...extra } });
+    const link = { url: 'https://claude.ai/oauth?x=1' };
+    ctx.document.body = new El('body');
+    ctx.document.visibilityState = 'visible';
+    El.prototype.showModal = function () { this.open = true; };
+    El.prototype.focus = () => {};
+    const run = s => vm.runInContext(s, ctx);
+    ctx.uaHandleUpdated = () => {};
+    let answerPost;
+    ctx.fetch = () => new Promise(r => { answerPost = b => r({ ok: true, status: 201, json: async () => b }); });
+    const starting = run('clStartLogin')({ machine_id: 'm1', profile: 'qiscus' });
+    run('clHandleUpdate')(loginMsg('starting'));
+    run('clHandleUpdate')(loginMsg('url', link));
+    answerPost(loginMsg('starting').login);
+    await starting;
+    const view = run('clState').view;
+    assert.strictEqual(run("clState.logins.get('race1').state"), 'url', 'late POST snapshot does not roll the login back');
+    assert.strictEqual(view.form.hidden, false, 'the code field stays');
+    assert.strictEqual(view.link.href, link.url);
+    // Same for the resync list, and a login that started while the list was on its way is not "ended".
+    let answerGet;
+    ctx.fetch = () => new Promise(r => { answerGet = b => r({ ok: true, status: 200, json: async () => b }); });
+    const resync = run('clResync')();
+    run('clHandleUpdate')({ login: { ...loginMsg('starting').login, id: 'late1', profile: 'work' } });
+    answerGet({ logins: [loginMsg('starting').login] });
+    await resync;
+    assert.strictEqual(run("clState.logins.get('race1').state"), 'url');
+    assert.strictEqual(run("clState.logins.get('late1').state"), 'starting');
+    // Known before and no longer listed = over; a real WS ending always applies.
+    const resync2 = run('clResync')();
+    answerGet({ logins: [loginMsg('url', link).login] });
+    await resync2;
+    assert.strictEqual(run("clState.logins.get('late1').state"), 'failed');
+    run('clHandleUpdate')(loginMsg('done'));
+    assert.strictEqual(view.form.hidden, true);
+    assert.ok(view.status.textContent.startsWith('Signed in.'));
+
     // "Sign in again" on a failed run: needs claude_auth with a machine, a valid profile name; text only.
     const build = vm.runInContext('buildClaudeAuthAction', ctx);
     vm.runInContext('clStartLogin = t => __starts.push(t)', Object.assign(ctx, { __starts: [] }));
@@ -25157,6 +25206,12 @@ async function run() {
     const usedBy = c => c.byClass('ua-used-by').map(n => n.textContent);
     assert.deepStrictEqual(usedBy(card('m-a')), ['Used by Ara, Ara/Sofia', `Used by ${evilHost}`, 'Not used by any agent'], 'one line per profile, labels as literal text');
     assert.deepStrictEqual(usedBy(card('m-b')), ['Not used by any agent']);
+    const headCount = vm.runInContext('uaAccountCount', ctx);
+    const cp = (email, logged_in = true) => ({ claude: { logged_in, account: { email } } });
+    const counted = { accounts: { claude: ['me@x.com'], codex: ['me@x.com'] } };
+    const withProfiles = [{ claude_profiles: [cp('Work@x.com'), cp('ME@x.com'), cp('out@x.com', false), { claude: null }] }, { claude_profiles: [cp('work@x.com')] }, {}];
+    assert.strictEqual(headCount(counted, withProfiles, 'claude'), 2, 'header counts named profiles, each email once, signed-out ones not');
+    assert.strictEqual(headCount(counted, withProfiles, 'codex'), 1);
     assert.strictEqual(card('m-a').byClass('ua-profiles-error').length, 0, 'no registry error line when the registry was read');
 
     const actBtn = (c, label) => c.byClass('ua-act').filter(b => b.textContent.startsWith(label));
@@ -40312,11 +40367,15 @@ async function run() {
       assert.strictEqual(r.status, 400);
       r = await req('POST', '/api/claude-login', { machine_id: 'ffffffffffffffff', profile: 'qiscus' });
       assert.strictEqual(r.status, 404);
+      const startedLines = () => db.prepare("SELECT COUNT(*) AS c FROM messages WHERE room_id=? AND state='system_event' AND content LIKE '%\"qiscus\"%: sign-in started · reauth'").get(roomA).c;
+      const startedBefore = startedLines();
       r = await req('POST', '/api/claude-login', { machine_id: MA, profile: 'qiscus', room_id: roomA });
       assert.strictEqual(r.status, 201, JSON.stringify(r.body));
       loginQ = r.body;
       assert.deepStrictEqual([loginQ.state, loginQ.profile, loginQ.hostname, loginQ.room_id], ['starting', 'qiscus', 'cp-mac', roomA]);
       assert.strictEqual((await req('POST', '/api/claude-login', { machine_id: MA, profile: 'qiscus' })).body.id, loginQ.id);
+      assert.strictEqual((await req('POST', '/api/claude-login', { machine_id: MA, profile: 'qiscus', room_id: roomA })).status, 200);
+      assert.strictEqual(startedLines(), startedBefore + 1, 'a sign-in started from the picker is announced in its room once, joining it is not');
       r = await req('POST', '/api/claude-login', { machine_id: MA, profile: 'gmail' });
       assert.strictEqual(r.status, 201);
       loginG = r.body;

@@ -394,13 +394,25 @@ function uaRefreshButton(label, busy, disabled, onClick, ariaLabel) {
   return b;
 }
 
+// Distinct signed-in emails of a harness over all machines. The server's `accounts` covers default logins only
+// (it feeds the mismatch notice); for Claude the header also counts named profiles, each shown as its own card.
+function uaAccountCount(d, machines, id) {
+  const emails = new Set((Array.isArray(d.accounts?.[id]) ? d.accounts[id] : []).map(e => String(e).toLowerCase()));
+  if (id === 'claude') {
+    machines.forEach(m => (Array.isArray(m.claude_profiles) ? m.claude_profiles : []).forEach(p => {
+      const email = p?.claude && p.claude.logged_in !== false ? p.claude.account?.email : null;
+      if (email) emails.add(String(email).toLowerCase());
+    }));
+  }
+  return emails.size;
+}
+
 function uaRenderHeader(d, machines) {
   const head = uaEl('header', 'ua-head');
   const text = uaEl('div', 'ua-head-text');
-  const accounts = d.accounts || {};
   const parts = [uaPlural(machines.length, 'machine', 'machines')];
   UA_HARNESSES.forEach(h => {
-    const n = Array.isArray(accounts[h.id]) ? accounts[h.id].length : 0;
+    const n = uaAccountCount(d, machines, h.id);
     if (n) parts.push(`${h.label}: ${uaPlural(n, 'account', 'accounts')}`);
   });
   text.appendChild(uaEl('h2', 'ua-title', machines.length ? parts.join(' · ') : 'No machines yet'));

@@ -887,7 +887,7 @@ Which Claude / Codex account each agent machine is logged into + plan-limit usag
 |---|---|
 | `POST /api/claude-profiles` `{machine_id,name,config_dir?}` | 201 `{name,config_dir}` (agent writes its registry via WS `claude_profile_add`); 400 validation; 409 exists / no online agent with feature `claude_profiles`; 504 agent silent |
 | `DELETE /api/claude-profiles` `{machine_id,name}` | 200; 409 `{error, used_by:[{actor_id,sub_agent_id,label}]}` while an agent or sub-agent SELECTS it (stored value) |
-| `POST /api/claude-login` `{machine_id,profile,room_id?}` | 201 login; 200 the running one; 409 offline / too old (older agent: `default` only) |
+| `POST /api/claude-login` `{machine_id,profile,room_id?}` | 201 login (with `room_id` the room gets one "sign-in started" line); 200 the running one; 409 offline / too old (older agent: `default` only) |
 | `GET /api/claude-login` | `{ logins }` active ones |
 | `POST /api/claude-login/:id/code` `{code}` | 202; 400 (≤512, one line); 404; 409 wrong state |
 | `DELETE /api/claude-login/:id` | cancel (agent gets `reauth_cancel`) |
