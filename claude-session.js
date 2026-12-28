@@ -262,9 +262,12 @@ class ClaudeSession extends EventEmitter {
       const durationMs = event.duration_ms || null;
       const subtype = event.subtype || null;
       const isError = event.is_error === true;
+      // The CLI's own final text. After streamed tokens `content` no longer holds it, so a limit that
+      // hits mid-answer is only visible here.
+      const resultText = typeof event.result === 'string' ? event.result : '';
       const resolve = this._currentResolve;
       this._clearCurrent();
-      resolve?.({ content, sessionId, usage, modelUsage, totalCostUsd, durationMs, subtype, isError });
+      resolve?.({ content, sessionId, usage, modelUsage, totalCostUsd, durationMs, subtype, isError, resultText });
     }
   }
 

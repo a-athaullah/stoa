@@ -685,6 +685,8 @@ Jika kredensial Claude agent kedaluwarsa, agent akan membalas dengan "Not logged
 
 Untuk keluar dari akun Claude agent (misalnya untuk ganti akun atau test flow re-auth), ketik `/logout` di room single-agent yang sama.
 
+**Ganti akun setelah kena limit:** saat run Claude berhenti dengan "You've hit your … limit", Stoa menutup proses Claude tersebut. Setelah login ke akun lain, cukup kirim pesan berikutnya: sesi yang sama dilanjutkan dengan login baru, tanpa restart agent.
+
 > Kedua command ini dibatasi untuk room dengan tepat satu AI agent, karena kredensial Claude bersifat global per mesin — re-autentikasi berlaku untuk semua agent di mesin tersebut.
 
 ### Kesehatan Sesi Login

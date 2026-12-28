@@ -682,6 +682,8 @@ curl -fsSL "http://YOUR_SERVER:3000/install.cmd?token=<TOKEN>" -o install.cmd &&
 
 如需退出代理的 Claude 账号（例如切换账号或测试重新认证流程），在同一单代理房间中输入 `/logout`。
 
+**达到用量上限后切换账号：** 当 Claude 运行因“You've hit your … limit”停止时，Stoa 会关闭该 Claude 进程。登录另一个账号后，只需发送下一条消息，即可用新登录继续同一会话，无需重启代理。
+
 > 两个命令都限制在只有一个 AI 代理的房间中使用，因为 Claude 凭据是全机器共享的——重新认证会影响该机器上的所有代理。
 
 ### 登录会话健康检查
