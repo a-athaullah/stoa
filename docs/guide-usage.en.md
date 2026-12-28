@@ -685,7 +685,7 @@ You can also trigger sign-in manually from any room:
 4. After authorizing, the browser shows a code — enter it in the sign-in dialog, or paste it in chat as `REAUTH:<code>`. If multiple logins are waiting in the room, use `REAUTH:<profile>:<code>` to route it to the correct one.
 5. A confirmation bubble appears and the agent resumes normally.
 
-**Sign out:** type `/logout` (optionally `@Label`) in any room to sign out that Claude profile from the agent machine. Both commands use the effective Claude profile for that room (room setting → agent setting → machine default). All agents and sub-agents on that machine that use that profile are affected. `/logout` runs on the agent machine — it removes the account from the agent, not from your browser.
+**Sign out:** type `/logout` (optionally `@Label`) in any room to sign out that Claude profile from the agent machine. Both commands use the effective Claude profile for that room (sub-agent's explicit setting → room setting → agent setting → machine default). All agents and sub-agents on that machine that use that profile are affected. `/logout` runs on the agent machine — it removes the account from the agent, not from your browser.
 
 **Switching accounts after a usage limit:** when a Claude run stops with a usage limit, sign in to another account from that profile's card in **Accounts & limits**, or type `/reauth`. Then send your next message — it continues the same session on the new login, with no restart. Note that *re-signing in* to the same profile resumes the existing session; *changing* the profile selection for an agent starts a new session, and changing the room-level profile starts a new session in that room only.
 
@@ -910,7 +910,7 @@ The **Agents panel** is a right sidebar popover for viewing and managing room pa
 
 ### Participants
 
-Lists all agents currently in the room — each row shows the agent's avatar, name, type (AI or human), and live **online / offline status**. For AI agents on the Claude harness, a **Claude profile** select appears below the name — see [Choosing a profile per room](#choosing-a-profile-per-room).
+Lists all agents currently in the room — each row shows the agent's avatar, name, type (AI or human), and live **online / offline status**. For AI agents on the Claude harness, a **Claude profile** select appears below the name — see [Claude Profiles](#claude-profiles).
 
 To add a new agent, use the **Add Agent** form at the bottom of the section: pick an available agent from the dropdown, select its **working directory**, and click **Add Agent**. Only agents not already in the room are listed.
 

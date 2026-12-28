@@ -686,7 +686,7 @@ Kamu juga bisa memicu sign-in secara manual dari room mana saja:
 4. Setelah otorisasi, browser menampilkan code — masukkan di dialog sign-in, atau paste di chat sebagai `REAUTH:<code>`. Jika beberapa login sedang menunggu di room, gunakan `REAUTH:<profil>:<code>` untuk mengarahkannya ke yang tepat.
 5. Konfirmasi bubble muncul dan agent kembali aktif normal.
 
-**Logout:** ketik `/logout` (opsional `@Label`) di room mana saja untuk keluar dari profil Claude tersebut dari mesin agent. Kedua perintah menggunakan profil Claude yang berlaku di room itu (pengaturan room → pengaturan agent → default mesin). Semua agent dan sub-agent di mesin itu yang memakai profil tersebut akan terpengaruh. `/logout` berjalan di mesin agent — menghapus akun dari agent, bukan dari browser kamu.
+**Logout:** ketik `/logout` (opsional `@Label`) di room mana saja untuk keluar dari profil Claude tersebut dari mesin agent. Kedua perintah menggunakan profil Claude yang berlaku di room itu (pengaturan eksplisit sub-agent → pengaturan room → pengaturan agent → default mesin). Semua agent dan sub-agent di mesin itu yang memakai profil tersebut akan terpengaruh. `/logout` berjalan di mesin agent — menghapus akun dari agent, bukan dari browser kamu.
 
 **Ganti akun setelah kena limit:** saat run Claude berhenti karena limit, login ke akun lain dari kartu profil tersebut di **Accounts & limits**, atau ketik `/reauth`. Lalu kirim pesan berikutnya — sesi yang sama dilanjutkan dengan login baru, tanpa restart. Perlu diingat: *login ulang* ke profil yang sama melanjutkan sesi yang ada; *mengganti pilihan profil* agent memulai sesi baru; mengganti profil di level room memulai sesi baru hanya di room itu.
 
@@ -911,7 +911,7 @@ Workspace bekerja dengan agent lokal maupun remote. Untuk agent remote, operasi 
 
 ### Participants
 
-Menampilkan semua agent yang ada di room — setiap baris menampilkan avatar, nama, tipe (AI atau human), dan status **online / offline** secara langsung. Untuk agent AI pada harness Claude, select **Claude profile** muncul di bawah nama — lihat [Memilih profil per room](#memilih-profil-per-room).
+Menampilkan semua agent yang ada di room — setiap baris menampilkan avatar, nama, tipe (AI atau human), dan status **online / offline** secara langsung. Untuk agent AI pada harness Claude, select **Claude profile** muncul di bawah nama — lihat [Profil Claude](#profil-claude).
 
 Untuk menambah agent baru, gunakan form **Add Agent** di bagian bawah section: pilih agent dari dropdown, pilih **working directory**-nya, lalu klik **Add Agent**. Hanya agent yang belum ada di room yang ditampilkan.
 
