@@ -25209,6 +25209,17 @@ async function run() {
     const usedBy = c => c.byClass('ua-used-by').map(n => n.textContent);
     assert.deepStrictEqual(usedBy(card('m-a')), ['Used by Ara, Ara/Sofia', `Used by ${evilHost}`, 'Not used by any agent'], 'one line per profile, labels as literal text');
     assert.deepStrictEqual(usedBy(card('m-b')), ['Not used by any agent']);
+    const savedReq = ctx.clRequest;
+    const panelMsg = () => vm.runInContext('uaState.panelMsg', ctx).get(vm.runInContext('uaPanelKey', ctx)(data.machines[0], 'qiscus'));
+    const roomRows = [{ actor_id: 2, sub_agent_id: null, label: 'Ara' }, { actor_id: 2, sub_agent_id: null, room_id: 11, room_title: 'Checkout', label: 'Ara in room "Checkout"' }, { actor_id: 2, sub_agent_id: null, room_id: 12, room_title: 'Old, notes', label: 'Ara in room "Old, notes" (archived)' }];
+    ctx.clRequest = async () => ({ ok: false, status: 409, error: 'in use', data: { used_by: roomRows } });
+    await vm.runInContext('uaRemoveProfile', ctx)(data.machines[0], 'qiscus');
+    assert.strictEqual(panelMsg(), 'Used by Ara, Ara in room "Checkout", Ara in room "Old, notes" (archived). Pick another Claude profile for them first. For a room, change it in that room’s Agents panel.', 'a refusal naming rooms says where to change them');
+    ctx.clRequest = async () => ({ ok: false, status: 409, error: 'in use', data: { used_by: roomRows.slice(0, 1) } });
+    await vm.runInContext('uaRemoveProfile', ctx)(data.machines[0], 'qiscus');
+    assert.strictEqual(panelMsg(), 'Used by Ara. Pick another Claude profile for them first.', 'no room rows, no room hint');
+    vm.runInContext('uaState.panelMsg', ctx).clear();
+    ctx.clRequest = savedReq;
     const headCount = vm.runInContext('uaAccountCount', ctx);
     const cp = (email, logged_in = true) => ({ claude: { logged_in, account: { email } } });
     const counted = { accounts: { claude: ['me@x.com'], codex: ['me@x.com'] } };
@@ -25481,6 +25492,159 @@ async function run() {
     const n = fjsonCalls.length;
     ctx.handleActorRemoved(8, [1]); await flush();
     assert.strictEqual(fjsonCalls.length, n, 'a closed popover is not reloaded');
+  });
+
+  await test('room agents popover — per-room Claude profile select: options, save, rollback on error, live update, non-claude clear', async () => {
+    const vm = require('vm');
+    const fs = require('fs');
+    class El {
+      constructor(tag) { this.tagName = tag.toUpperCase(); this.style = {}; this.dataset = {}; this.children = []; this.parentNode = null; this._text = ''; this.attrs = {}; this.cls = new Set();
+        const cls = this.cls; this.classList = { add: (...c) => c.forEach(x => cls.add(x)), remove: (...c) => c.forEach(x => cls.delete(x)), toggle: (c, on) => (on ?? !cls.has(c)) ? cls.add(c) : cls.delete(c), contains: c => cls.has(c) }; }
+      set className(v) { String(v).split(/\s+/).filter(Boolean).forEach(c => this.classList.add(c)); }
+      get className() { return [...this.cls].join(' '); }
+      appendChild(c) { if (c.parentNode) c.remove(); c.parentNode = this; this.children.push(c); return c; }
+      append(...cs) { for (const c of cs) this.appendChild(typeof c === 'string' ? Object.assign(new El('#text'), { textContent: c }) : c); }
+      remove() { const p = this.parentNode; if (p) { p.children = p.children.filter(x => x !== this); this.parentNode = null; } }
+      replaceChildren(...cs) { this.children.forEach(c => { c.parentNode = null; }); this.children = []; this.append(...cs); }
+      set innerHTML(v) { this.children.forEach(c => { c.parentNode = null; }); this.children = []; this._text = String(v).replace(/<[^>]*>/g, ''); }
+      get innerHTML() { return ''; }
+      set textContent(v) { this.children = []; this._text = String(v); }
+      get textContent() { return this._text + this.children.map(c => c.textContent).join(''); }
+      setAttribute(k, v) { this.attrs[k] = String(v); } getAttribute(k) { return this.attrs[k]; }
+      addEventListener() {} removeEventListener() {} focus() {} click() {}
+      getBoundingClientRect() { return { top: 0, left: 0, bottom: 0, right: 0, width: 0, height: 0 }; }
+      querySelector() { return null; } querySelectorAll() { return []; }
+      contains(n) { for (let x = n; x; x = x.parentNode) if (x === this) return true; return false; }
+      get options() { return this.children.filter(c => c.tagName === 'OPTION'); }
+    }
+    const doc = { body: new El('body'), createElement: t => new El(t), createTextNode: t => Object.assign(new El('#text'), { textContent: t }), getElementById: id => (id === 'room-sidebar' ? sidebar : null),
+      querySelector: () => null, querySelectorAll: () => [], addEventListener() {}, removeEventListener() {}, contains: n => doc.body.contains(n) };
+    const sidebar = doc.body.appendChild(new El('div'));
+    const server = {
+      actors: [
+        { id: 1, name: 'Aan', type: 'human' },
+        { id: 7, name: 'Quill', type: 'ai', adapter: 'claude', claude_profile: 'work', claude_profiles: ['default', 'work', 'home'], online: true },
+        { id: 8, name: 'Wren', type: 'ai', adapter: 'codex', claude_profile: null, claude_profiles: ['work'] },
+        { id: 9, name: 'Moss', type: 'ai', adapter: 'codex', claude_profile: null, claude_profiles: null },
+        { id: 10, name: 'Fern', type: 'ai', claude_profile: null, claude_profiles: ['work'] },
+      ],
+      parts: [
+        { actor_id: 1, name: 'Aan', type: 'human', claude_profile: null },
+        { actor_id: 7, name: 'Quill', type: 'ai', claude_profile: null },
+        { actor_id: 8, name: 'Wren', type: 'ai', claude_profile: 'work' },
+        { actor_id: 9, name: 'Moss', type: 'ai', claude_profile: null },
+        { actor_id: 10, name: 'Fern', type: 'ai', claude_profile: 'gone' },
+      ],
+    };
+    const fjsonCalls = [];
+    const fjson = async url => {
+      fjsonCalls.push(url);
+      const snap = JSON.parse(JSON.stringify(server));
+      if (url.endsWith('/participants')) return snap.parts;
+      if (url.endsWith('/sub-agents')) return [];
+      if (url === '/api/actors') return snap.actors;
+      return [];
+    };
+    const toasts = [];
+    const calls = [];
+    let reply = null; let release = null;
+    const fetchFn = async (url, opts) => {
+      calls.push({ url, method: opts.method, body: JSON.parse(opts.body) });
+      if (release) await new Promise(r => { release = r; });
+      const { status, data } = reply();
+      return { ok: status < 400, status, json: async () => data };
+    };
+    const ctx = { document: doc, window: { innerWidth: 1280, innerHeight: 800, addEventListener() {} }, localStorage: { getItem: () => null, setItem() {}, removeItem() {} }, fjson, fetch: fetchFn,
+      requestAnimationFrame: f => f(), setTimeout: f => f(), getAvailableModels: () => [], showToast: (m, o) => toasts.push({ m, error: !!o?.error }), console,
+      humanActor: { id: 1 }, allActors: [], actorByName: {}, settingsActors: [], sRowStates: new Map(), currentRoomId: 5,
+      roomParticipantsCache: { 5: [{ actor_id: 7, claude_profile: null }], 6: [{ actor_id: 7, claude_profile: null }] },
+      syncNewRoomBtn() {}, refreshRoomList() {}, renderChatHeader() {}, isPrimaryParticipant: () => false, makePrimaryBadge: () => new El('span'),
+      tasksRailButton: mkBtn => mkBtn('Tasks', '', () => {}) };
+    vm.createContext(ctx);
+    for (const f of ['public/js/settings/agents.js', 'public/js/rooms/room-sidebar.js']) vm.runInContext(fs.readFileSync(path.join(__dirname, f), 'utf8'), ctx);
+    const flush = () => new Promise(r => setImmediate(r));
+    ctx.renderRoomSidebar({ id: 5, title: 'Checkout' }, []);
+    sidebar.children.find(b => b.dataset.tooltip === 'Agents').onclick(); await flush(); await flush();
+    const pop = () => doc.body.children.find(c => c.classList.contains('h-rsb-popover'));
+    const walk = (n, out = []) => { out.push(n); n.children.forEach(c => walk(c, out)); return out; };
+    const sel = actorId => walk(pop()).find(n => n.tagName === 'SELECT' && n.id === `rsb-cp-5-${actorId}`);
+    const opts = s => s.options.map(o => [o.value, o.textContent]);
+
+    const q = sel(7);
+    assert.ok(q, 'a claude agent gets the select');
+    assert.deepStrictEqual(opts(q), [['', 'inherit (work)'], ['default', 'default'], ['work', 'work'], ['home', 'home']]);
+    assert.strictEqual(q.value, '', 'no room value = inherit');
+    const label = walk(pop()).find(n => n.tagName === 'LABEL' && n.htmlFor === q.id);
+    assert.ok(label && label.textContent === 'Claude profile', 'the label is tied to the select');
+    const hint = walk(pop()).find(n => n.id === q.attrs['aria-describedby']);
+    assert.match(hint.textContent, /^Applies to this room only\. Changing it starts a new session here; sub-agents on inherit follow it\.$/);
+    assert.ok(!walk(pop()).some(n => n.tagName === 'SELECT' && n.id === 'rsb-cp-5-1'), 'a human gets no select');
+    assert.ok(!sel(9), 'a non-claude agent without a room value gets no select');
+    assert.deepStrictEqual(opts(sel(8)), [['', 'inherit (default)'], ['work', 'work']], 'a non-claude agent with a stored value can only clear it');
+    assert.match(walk(pop()).find(n => n.id === sel(8).attrs['aria-describedby']).textContent, /Wren does not run on Claude/);
+    assert.deepStrictEqual(opts(sel(10)).at(-1), ['gone', 'gone (missing)'], 'an adapter-less agent counts as claude; a vanished name stays selected as missing');
+    assert.strictEqual(sel(10).value, 'gone');
+
+    reply = () => ({ status: 200, data: { ok: true, actor_id: 7, claude_profile: 'home' } });
+    release = () => {};
+    q.value = 'home';
+    const saving = q.onchange();
+    await flush();
+    assert.strictEqual(q.disabled, true, 'disabled while saving');
+    release(); await saving;
+    release = null;
+    assert.deepStrictEqual(calls.at(-1), { url: '/api/rooms/5/participants/7', method: 'PATCH', body: { claude_profile: 'home' } });
+    assert.strictEqual(q.disabled, false);
+    assert.strictEqual(q.value, 'home');
+    assert.strictEqual(ctx.roomParticipantsCache[5][0].claude_profile, 'home', 'the room cache follows');
+    assert.strictEqual(ctx.roomParticipantsCache[6][0].claude_profile, null, 'another room is untouched');
+    assert.deepStrictEqual(toasts.at(-1), { m: 'Quill in this room: Claude profile home. A changed profile starts a new session here.', error: false });
+
+    reply = () => ({ status: 400, data: { error: 'Unknown Claude profile "default2"' } });
+    q.value = 'default';
+    await q.onchange();
+    assert.strictEqual(q.value, 'home', 'a refused change puts the old value back');
+    assert.strictEqual(q.disabled, false);
+    assert.deepStrictEqual(toasts.at(-1), { m: 'Unknown Claude profile "default2"', error: true });
+    assert.deepStrictEqual(calls.at(-1).body, { claude_profile: 'default' });
+
+    reply = () => { throw new Error('offline'); };
+    q.value = '';
+    await q.onchange();
+    assert.strictEqual(q.value, 'home', 'a network failure puts the old value back');
+    assert.deepStrictEqual(toasts.at(-1), { m: 'Failed to change Claude profile', error: true });
+
+    reply = () => ({ status: 200, data: { ok: true, actor_id: 7, claude_profile: null } });
+    q.value = '';
+    await q.onchange();
+    assert.deepStrictEqual(calls.at(-1).body, { claude_profile: null }, 'inherit is sent as null');
+    assert.strictEqual(q.value, '');
+    assert.strictEqual(toasts.at(-1).m, 'Quill in this room: inherit (work). A changed profile starts a new session here.');
+
+    ctx.applyRsbParticipantUpdate({ type: 'participant_updated', room_id: 5, actor_id: 7, claude_profile: 'default' });
+    assert.strictEqual(q.value, 'default', 'a change from another tab shows in the open popover');
+    assert.strictEqual(ctx.roomParticipantsCache[5][0].claude_profile, 'default');
+    ctx.applyRsbParticipantUpdate({ type: 'participant_updated', room_id: 6, actor_id: 7, claude_profile: 'work' });
+    assert.strictEqual(q.value, 'default', 'another room\'s change leaves this popover alone');
+    assert.strictEqual(ctx.roomParticipantsCache[6][0].claude_profile, 'work', 'but its cache follows');
+    ctx.applyRsbParticipantUpdate({ type: 'participant_updated', room_id: 5, actor_id: 7 });
+    assert.strictEqual(q.value, 'default', 'an update without claude_profile changes nothing');
+    ctx.applyRsbParticipantUpdate({ type: 'participant_updated', room_id: 5, actor_id: 8, claude_profile: null });
+    assert.strictEqual(sel(8).value, '', 'a cleared value on a non-claude agent shows inherit');
+
+    const n = fjsonCalls.length;
+    server.parts.find(p => p.actor_id === 9).claude_profile = 'work';
+    ctx.applyRsbParticipantUpdate({ type: 'participant_updated', room_id: 5, actor_id: 9, claude_profile: 'work' });
+    await flush(); await flush();
+    assert.ok(fjsonCalls.length > n, 'a value for an agent without a select reloads the popover');
+    assert.ok(sel(9), 'which then shows the select so it can be cleared');
+
+    ctx.closeRsbPopover();
+    const m = fjsonCalls.length;
+    ctx.applyRsbParticipantUpdate({ type: 'participant_updated', room_id: 5, actor_id: 9, claude_profile: 'home' });
+    await flush();
+    assert.strictEqual(fjsonCalls.length, m, 'a closed popover is not reloaded');
+    assert.strictEqual(ctx.roomParticipantsCache[5].length, 1);
   });
 
   await test('schedules panel — every form spec passes server validation unchanged, summaries and next run read naturally', () => {
@@ -39976,6 +40140,46 @@ async function run() {
       assert.ok(cp.normalizeStoredProfile(5).error);
     });
 
+    await test('room claude profile — order sub-agent > room > agent > default, every combination; an invalid stored room value inherits', () => {
+      const AGENT = [null, 'qiscus'];
+      const ROOM = [null, 'default', 'gmail', 'Bad Name', 5];
+      const SUB = [undefined, null, 'default', 'work'];
+      for (const a of AGENT) for (const r of ROOM) for (const s of SUB) {
+        const expected = s === 'default' || s === 'work' ? s
+          : r === 'default' || r === 'gmail' ? r
+          : a || 'default';
+        const sub = s === undefined ? null : { claude_profile: s };
+        assert.strictEqual(cp.effectiveProfile(a, sub, r), expected, `agent=${a} room=${r} sub=${s}`);
+      }
+      assert.strictEqual(cp.effectiveProfile('qiscus', null, 'default'), 'default', 'room "default" beats a named agent');
+      assert.strictEqual(cp.effectiveProfile('qiscus', { claude_profile: null }, 'gmail'), 'gmail', 'an inheriting sub-agent follows the room');
+      assert.strictEqual(cp.effectiveProfile('qiscus', null), 'qiscus', 'no room argument = the agent, as before');
+    });
+
+    await test('room claude profile — migration only adds room_participants.claude_profile (NULL for every row), rows kept, ≡ baseline', () => {
+      const Database = require('better-sqlite3');
+      const { applyMigration, splitSqlStatements } = require('./lib/migrations');
+      const MIG = '20261229-room-claude-profile.sql';
+      const pre = new Database(':memory:');
+      const base = new Database(':memory:');
+      try {
+        pre.exec(`CREATE TABLE room_participants (id INTEGER PRIMARY KEY AUTOINCREMENT, room_id INTEGER NOT NULL, actor_id INTEGER NOT NULL,
+          joined_at TEXT DEFAULT (datetime('now')), invited_by INTEGER DEFAULT NULL, notify_on_message INTEGER DEFAULT 1, auto_respond INTEGER DEFAULT 0,
+          workdir_id INTEGER DEFAULT NULL, UNIQUE (room_id, actor_id))`);
+        pre.exec(splitSqlStatements(fsC.readFileSync(path.join(__dirname, 'db', 'schema.sqlite.sql'), 'utf8')).find(st => /CREATE TABLE IF NOT EXISTS migrations\b/.test(st)));
+        const ins = pre.prepare('INSERT INTO room_participants (room_id, actor_id, notify_on_message, workdir_id) VALUES (?,?,?,?)');
+        ins.run(1, 10, 1, 3); ins.run(1, 11, 0, null); ins.run(2, 10, 1, 4);
+        const before = pre.prepare('SELECT * FROM room_participants ORDER BY id').all();
+        assert.deepStrictEqual(applyMigration(pre, MIG, fsC.readFileSync(path.join(__dirname, 'migrations', MIG), 'utf8')), { status: 'applied' });
+        const after = pre.prepare('SELECT * FROM room_participants ORDER BY id').all();
+        assert.deepStrictEqual(after, before.map(r => ({ ...r, claude_profile: null })), 'every row kept, the new column NULL = inherit');
+        const schema = fsC.readFileSync(path.join(__dirname, 'db', 'schema.sqlite.sql'), 'utf8');
+        base.exec(splitSqlStatements(schema).find(st => /CREATE TABLE IF NOT EXISTS room_participants\b/.test(st)));
+        const cols = (d) => d.prepare('PRAGMA table_info(room_participants)').all().map(c => [c.name, c.type, c.dflt_value, c.notnull]);
+        assert.deepStrictEqual(cols(pre), cols(base), 'migrated table ≡ db/schema.sqlite.sql');
+      } finally { pre.close(); base.close(); }
+    });
+
     // A fake `claude auth login` process: records its spawn env and what reaches its stdin.
     const fakeSpawner = () => {
       const procs = [];
@@ -40497,6 +40701,257 @@ async function run() {
       assert.deepStrictEqual(m.claude_used_by.default, []);
       assert.strictEqual(m.can_manage, true);
       assert.strictEqual((await req('GET', '/api/usage/accounts')).body.machines.find(x => x.machine_id === MB)?.can_manage ?? false, false);
+    });
+
+    // ── Claude profile per room (task #61) ─────────────────────────────────────────────────────────
+    let roomA2 = null, pidA2 = null, h3 = null, saInh = null, saSubId = null, threadA2 = null;
+    const trigIn = (roomId, pred = () => true) => waitForWsMessage(A.ws, x => x.type === 'agent_trigger' && x.room_id === roomId && pred(x), 5000);
+    const sendIn = (sock, roomId, content, threadId) => sock.send(JSON.stringify({ type: 'send_message', room_id: roomId, content, ...(threadId ? { thread_id: threadId } : {}) }));
+    const roomValue = (pid) => db.prepare('SELECT claude_profile FROM room_participants WHERE id=?').get(pid).claude_profile;
+    const sessOf = (pid, threadId) => db.prepare('SELECT claude_session_id, claude_profile FROM ai_sessions WHERE participant_id=? AND thread_id=? AND sub_agent_id IS NULL').get(pid, threadId || 0);
+    const finish = async (roomId, m, sessionId, profile) => {
+      A.ws.send(JSON.stringify({ type: 'agent_complete', room_id: roomId, message_id: m.message_id, content: 'ok', claude_session_id: sessionId, claude_profile: profile }));
+      await waitUntil(() => db.prepare('SELECT state FROM messages WHERE id=?').get(m.message_id)?.state === 'complete', 3000);
+    };
+    const setRoom = async (roomId, actorId, value) => {
+      const r = await req('PATCH', `/api/rooms/${roomId}/participants/${actorId}`, { claude_profile: value });
+      assert.strictEqual(r.status, 200, JSON.stringify(r.body));
+    };
+
+    await test('room claude profile — Setup: a second room for the same agent, an inheriting sub-agent and the explicit one linked there', async () => {
+      await req('PATCH', `/api/actors/${A.actorId}`, { claude_profile: 'qiscus' });
+      const r = await req('POST', '/api/rooms', { title: '__cp-room-a2__', workdir_id: A.workdirId, participant_ids: [A.actorId] });
+      assert.strictEqual(r.status, 200, JSON.stringify(r.body));
+      roomA2 = r.body.id; testRoomIds.push(roomA2);
+      pidA2 = db.prepare('SELECT id FROM room_participants WHERE room_id=? AND actor_id=?').get(roomA2, A.actorId).id;
+      const s = await req('POST', `/api/actors/${A.actorId}/sub-agents`, { label: 'cpinh', tier: 'quick' });
+      assert.strictEqual(s.status, 201, JSON.stringify(s.body));
+      saInh = s.body;
+      saSubId = (await req('GET', `/api/actors/${A.actorId}/sub-agents`)).body.find(x => x.label === 'cpsub').id;
+      assert.strictEqual((await req('POST', `/api/rooms/${roomA2}/sub-agents`, { sub_agent_id: saInh.id })).status, 200);
+      assert.strictEqual((await req('POST', `/api/rooms/${roomA2}/sub-agents`, { sub_agent_id: saSubId })).status, 200);
+      h3 = await openWsConnection(`ws://${HOST}:${PORT}`, cookieHeader());
+      sockets.push(h3);
+      h3.send(JSON.stringify({ type: 'join_room', room_id: roomA2 }));
+      await waitForWsMessage(h3, x => x.type === 'history');
+    });
+
+    await test('PATCH /api/rooms/:id/participants/:actorId — owner session only, 404s, validation, set / "default" / clear, participant_updated, returned by both participant GETs', async () => {
+      const url = `/api/rooms/${roomA2}/participants/${A.actorId}`;
+      const saved = sessionCookie; sessionCookie = null;
+      try {
+        assert.strictEqual((await req('PATCH', url, { claude_profile: 'gmail' })).status, 401, 'no credentials');
+        assert.strictEqual((await req('PATCH', url, { claude_profile: 'gmail' }, { 'x-agent-id': String(A.actorId), 'x-agent-secret': A.secret })).status, 403, 'the agent itself');
+      } finally { sessionCookie = saved; }
+      assert.strictEqual(roomValue(pidA2), null, 'refused calls stored nothing');
+      assert.strictEqual((await req('PATCH', `/api/rooms/99999999/participants/${A.actorId}`, { claude_profile: 'gmail' })).status, 404);
+      assert.strictEqual((await req('PATCH', `/api/rooms/${roomA2}/participants/${B.actorId}`, { claude_profile: null })).status, 404, 'not a participant of this room');
+      const humanPart = db.prepare("SELECT rp.actor_id FROM room_participants rp JOIN actors a ON a.id=rp.actor_id WHERE rp.room_id=? AND a.type='human'").get(roomA2);
+      assert.ok(humanPart, 'the owner is a participant');
+      let r = await req('PATCH', `/api/rooms/${roomA2}/participants/${humanPart.actor_id}`, { claude_profile: 'gmail' });
+      assert.strictEqual(r.status, 400);
+      assert.match(r.body.error, /only for AI agents/);
+      assert.strictEqual((await req('PATCH', url, {})).status, 400, 'missing field');
+      assert.strictEqual((await rawReq('PATCH', url, '{not json', 'application/json')).status, 400, 'invalid JSON');
+      assert.strictEqual((await req('PATCH', url, [])).status, 400, 'array body');
+      for (const bad of [5, true, '', '../etc', 'Bad Name', { x: 1 }]) {
+        assert.strictEqual((await req('PATCH', url, { claude_profile: bad })).status, 400, `bad value ${JSON.stringify(bad)}`);
+      }
+      r = await req('PATCH', url, { claude_profile: 'ghost' });
+      assert.strictEqual(r.status, 400);
+      assert.match(r.body.error, /does not exist/);
+      assert.strictEqual(roomValue(pidA2), null, 'nothing stored by any 400');
+      const ev = waitForWsMessage(h3, x => x.type === 'participant_updated' && x.room_id === roomA2, 3000);
+      r = await req('PATCH', url, { claude_profile: 'gmail' });
+      assert.deepStrictEqual([r.status, r.body], [200, { ok: true, actor_id: A.actorId, claude_profile: 'gmail' }]);
+      assert.deepStrictEqual(await ev, { type: 'participant_updated', room_id: roomA2, actor_id: A.actorId, claude_profile: 'gmail' });
+      assert.strictEqual((await req('GET', `/api/rooms/${roomA2}/participants`)).body.find(p => p.actor_id === A.actorId).claude_profile, 'gmail');
+      assert.strictEqual((await req('GET', `/api/rooms/participants?ids=${roomA2},${roomA}`)).body[roomA2].find(p => p.actor_id === A.actorId).claude_profile, 'gmail');
+      assert.strictEqual((await req('GET', `/api/rooms/${roomA}/participants`)).body.find(p => p.actor_id === A.actorId).claude_profile, null, 'the other room is untouched');
+      assert.deepStrictEqual((await req('PATCH', url, { claude_profile: 'default' })).body.claude_profile, 'default');
+      assert.strictEqual(roomValue(pidA2), 'default', '"default" is stored literally (forces the default login)');
+      assert.deepStrictEqual((await req('PATCH', url, { claude_profile: null })).body.claude_profile, null);
+      assert.strictEqual(roomValue(pidA2), null);
+    });
+
+    await test('room claude profile — dispatch: same agent gets a different profile per room; room "default" beats the named agent; unset room = the agent as before', async () => {
+      await setRoom(roomA2, A.actorId, 'gmail');
+      let t = trigIn(roomA2, x => !x.sub_agent);
+      sendIn(h3, roomA2, 'cp a2 first');
+      let m = await t;
+      threadA2 = m.thread_id || null;
+      assert.strictEqual(m.claude_profile, 'gmail', 'room A2 value');
+      await finish(roomA2, m, 'sess-a2-gmail', 'gmail');
+      assert.deepStrictEqual(sessOf(pidA2, threadA2), { claude_session_id: 'sess-a2-gmail', claude_profile: 'gmail' });
+      t = trigIn(roomA, x => !x.sub_agent);
+      humanSend(roomA, 'cp a unset', threadA);
+      m = await t;
+      assert.strictEqual(m.claude_profile, 'qiscus', 'room A has no value: the agent\'s profile, exactly as before');
+      await finish(roomA, m, 'sess-a-q', 'qiscus');
+      await setRoom(roomA, A.actorId, 'default');
+      t = trigIn(roomA, x => !x.sub_agent);
+      humanSend(roomA, 'cp a default', threadA);
+      m = await t;
+      assert.strictEqual(m.claude_profile, 'default', 'room "default" over a named agent');
+      assert.strictEqual(m.claude_session_id, null, 'the qiscus session is not resumed under default');
+      await finish(roomA, m, 'sess-a-def', 'default');
+    });
+
+    await test('room claude profile — changing room A starts a fresh session only in A; room A2 keeps resuming; no session row deleted', async () => {
+      let t = trigIn(roomA, x => !x.sub_agent);
+      humanSend(roomA, 'cp a same', threadA);
+      let m = await t;
+      assert.strictEqual(m.claude_session_id, 'sess-a-def', 'unchanged room value: resumed');
+      await completeRun(A.ws, roomA, m);
+      const rowsBefore = db.prepare('SELECT COUNT(*) AS c FROM ai_sessions WHERE participant_id IN (?, ?)').get(pidA, pidA2).c;
+      await setRoom(roomA, A.actorId, 'gmail');
+      t = trigIn(roomA, x => !x.sub_agent);
+      humanSend(roomA, 'cp a changed', threadA);
+      m = await t;
+      assert.deepStrictEqual([m.claude_profile, m.claude_session_id], ['gmail', null], 'room A changed: fresh session there');
+      await completeRun(A.ws, roomA, m);
+      t = trigIn(roomA2, x => !x.sub_agent);
+      sendIn(h3, roomA2, 'cp a2 again', threadA2);
+      m = await t;
+      assert.deepStrictEqual([m.claude_profile, m.claude_session_id], ['gmail', 'sess-a2-gmail'], 'room A2 untouched: resumed');
+      await completeRun(A.ws, roomA2, m);
+      assert.strictEqual(db.prepare('SELECT COUNT(*) AS c FROM ai_sessions WHERE participant_id IN (?, ?)').get(pidA, pidA2).c, rowsBefore, 'no row deleted');
+      assert.deepStrictEqual(sessOf(pidA, threadA), { claude_session_id: 'sess-a-def', claude_profile: 'default' }, 'room A row kept until a run overwrites it');
+    });
+
+    await test('room claude profile — sub-agents: inherit follows the room (mention and HTTP spawn), an explicit value wins; the list stays "without a room setting"', async () => {
+      await setRoom(roomA2, A.actorId, 'default');
+      const before = Math.max(0, ...A.inbox.filter(x => x.type === 'agent_trigger').map(x => x.message_id));
+      const runSub = async (said, send) => {
+        const t = trigIn(roomA2, x => x.sub_agent?.id === said);
+        await send();
+        const m = await t;
+        await completeRun(A.ws, roomA2, m);
+        return m;
+      };
+      let m = await runSub(saInh.id, () => sendIn(h3, roomA2, '@cpinh check'));
+      assert.strictEqual(m.claude_profile, 'default', 'inheriting sub-agent follows the room, not the agent (qiscus)');
+      m = await runSub(saSubId, () => sendIn(h3, roomA2, '@cpsub check'));
+      assert.strictEqual(m.claude_profile, 'gmail', 'explicit sub-agent value beats the room');
+      await setRoom(roomA2, A.actorId, 'gmail');
+      m = await runSub(saInh.id, () => sendIn(h3, roomA2, '@cpinh again'));
+      assert.strictEqual(m.claude_profile, 'gmail');
+      assert.strictEqual((await req('GET', `/api/actors/${A.actorId}/sub-agents`)).body.find(x => x.id === saInh.id).effective_claude_profile, 'qiscus', 'list has no room context');
+      // Spawned by the parent (stoa__sub_agent_trigger / HTTP): the stored value travels too.
+      await setRoom(roomA2, A.actorId, 'default');
+      m = await runSub(saSubId, async () => {
+        const r = await req('POST', `/api/rooms/${roomA2}/sub-agent-trigger`, { sub_agent_id: saSubId, task: 'cp spawn: report your profile' }, { 'x-agent-id': String(A.actorId), 'x-agent-secret': A.secret });
+        assert.strictEqual(r.status, 200, JSON.stringify(r.body));
+      });
+      assert.strictEqual(m.claude_profile, 'gmail', 'explicit value kept on a spawn');
+      m = await runSub(saInh.id, async () => {
+        const r = await req('POST', `/api/rooms/${roomA2}/sub-agent-trigger`, { sub_agent_id: saInh.id, task: 'cp spawn 2: report your profile' }, { 'x-agent-id': String(A.actorId), 'x-agent-secret': A.secret });
+        assert.strictEqual(r.status, 200, JSON.stringify(r.body));
+      });
+      assert.strictEqual(m.claude_profile, 'default', 'inherit follows the room on a spawn');
+      // The parent may be woken with the results: finish those runs so later tests see a quiet room.
+      await sleepP(300);
+      for (const w of A.inbox.filter(x => x.type === 'agent_trigger' && x.room_id === roomA2 && !x.sub_agent && x.message_id > before)) {
+        if (db.prepare('SELECT state FROM messages WHERE id=?').get(w.message_id)?.state !== 'complete') await completeRun(A.ws, roomA2, w);
+      }
+    });
+
+    await test('room claude profile — a profile removed from the machine: the run is still sent under that name, never default', async () => {
+      const snap = db.prepare('SELECT payload FROM harness_account_snapshots WHERE machine_id=?').get(MA).payload;
+      const p = JSON.parse(snap);
+      db.prepare('UPDATE harness_account_snapshots SET payload=? WHERE machine_id=?').run(JSON.stringify({ ...p, claude_profiles: p.claude_profiles.filter(x => x.name !== 'gmail') }), MA);
+      try {
+        await setRoom(roomA2, A.actorId, null);
+        assert.strictEqual((await req('PATCH', `/api/rooms/${roomA2}/participants/${A.actorId}`, { claude_profile: 'gmail' })).status, 400, 'cannot be chosen any more');
+        db.prepare('UPDATE room_participants SET claude_profile=? WHERE id=?').run('gmail', pidA2);
+        const t = trigIn(roomA2, x => !x.sub_agent);
+        sendIn(h3, roomA2, 'cp a2 gone', threadA2);
+        const m = await t;
+        assert.strictEqual(m.claude_profile, 'gmail', 'the agent fails it clearly, the server never swaps in default');
+        await completeRun(A.ws, roomA2, m);
+      } finally {
+        db.prepare('UPDATE harness_account_snapshots SET payload=? WHERE machine_id=?').run(snap, MA);
+      }
+    });
+
+    await test('room claude profile — an older agent with a named room profile: the run is refused asking for an update; codex agent: only null is accepted', async () => {
+      const pidB = db.prepare('SELECT id FROM room_participants WHERE room_id=? AND actor_id=?').get(roomB, B.actorId).id;
+      await setRoom(roomB, B.actorId, 'qiscus');
+      const triggered = [];
+      const onMsg = raw => { try { const x = JSON.parse(raw.toString()); if (x.type === 'agent_trigger') triggered.push(x); } catch {} };
+      B.ws.on('message', onMsg);
+      const hB = await openWsConnection(`ws://${HOST}:${PORT}`, cookieHeader());
+      sockets.push(hB);
+      hB.send(JSON.stringify({ type: 'join_room', room_id: roomB }));
+      await waitForWsMessage(hB, x => x.type === 'history');
+      const lastErr = () => db.prepare("SELECT id, content FROM messages WHERE room_id=? AND participant_id=? AND state='error' ORDER BY id DESC LIMIT 1").get(roomB, pidB);
+      const prev = lastErr()?.id || 0;
+      sendIn(hB, roomB, 'cp old agent room profile');
+      const row = await waitUntil(() => { const r = lastErr(); return r && r.id > prev && r; }, 5000);
+      assert.match(row.content, /Claude profile "qiscus" needs a newer Stoa client/);
+      assert.strictEqual(triggered.length, 0, 'no agent_trigger sent');
+      B.ws.off('message', onMsg);
+      const adapter = db.prepare('SELECT adapter FROM actors WHERE id=?').get(B.actorId).adapter;
+      db.prepare("UPDATE actors SET adapter='codex' WHERE id=?").run(B.actorId);
+      try {
+        for (const v of ['default', 'qiscus']) {
+          const r = await req('PATCH', `/api/rooms/${roomB}/participants/${B.actorId}`, { claude_profile: v });
+          assert.strictEqual(r.status, 400, v);
+          assert.match(r.body.error, /only for the claude harness/);
+        }
+        assert.strictEqual(roomValue(pidB), 'qiscus', 'stale value kept until cleared');
+        await setRoom(roomB, B.actorId, null);
+        assert.strictEqual(roomValue(pidB), null, 'null clears it on any harness');
+      } finally { db.prepare('UPDATE actors SET adapter=? WHERE id=?').run(adapter, B.actorId); }
+    });
+
+    await test('room claude profile — /reauth and /logout in a room use the agent\'s profile for that room', async () => {
+      assert.strictEqual((await req('DELETE', `/api/rooms/${roomA2}/sub-agents/${saSubId}`)).status, 200);
+      await setRoom(roomA2, A.actorId, 'gmail');
+      const asked = waitForWsMessage(A.ws, x => x.type === 'reauth_request', 3000);
+      sendIn(h3, roomA2, '/reauth');
+      const m = await asked;
+      assert.strictEqual(m.profile, 'gmail', 'agent qiscus, room gmail (cpinh inherits it: one target)');
+      assert.strictEqual((await req('DELETE', `/api/claude-login/${m.login_id}`)).status, 200);
+      const out = waitForWsMessage(A.ws, x => x.type === 'logout_request', 3000);
+      sendIn(h3, roomA2, '/logout');
+      assert.strictEqual((await out).profile, 'gmail');
+      await setRoom(roomA2, A.actorId, 'default');
+      const out2 = waitForWsMessage(A.ws, x => x.type === 'logout_request', 3000);
+      sendIn(h3, roomA2, '/logout');
+      assert.strictEqual((await out2).profile, 'default');
+      await sleepP(200);
+    });
+
+    await test('room claude profile — remove refused while a room selects the name (archived and non-claude rooms too); used by lists the rooms', async () => {
+      await setRoom(roomA2, A.actorId, 'gmail');
+      const byRoom = (rows) => rows.filter(u => u.room_id).sort((x, y) => x.room_id - y.room_id);
+      const roomRow = (roomId, title, archived = false) => ({ actor_id: A.actorId, sub_agent_id: null, room_id: roomId, room_title: title, label: `__test-cp-agent in room "${title}"${archived ? ' (archived)' : ''}` });
+      let r = await req('DELETE', '/api/claude-profiles', { machine_id: MA, name: 'gmail' });
+      assert.strictEqual(r.status, 409);
+      assert.match(r.body.error, /still selected/);
+      assert.deepStrictEqual(byRoom(r.body.used_by), [roomRow(roomA, '__cp-room-a__'), roomRow(roomA2, '__cp-room-a2__')]);
+      assert.ok(r.body.used_by.some(u => u.sub_agent_id === saSubId), 'the sub-agent row is still there');
+      const used = (await req('GET', '/api/usage/accounts')).body.machines.find(x => x.machine_id === MA).claude_used_by;
+      assert.deepStrictEqual(byRoom(used.gmail), [roomRow(roomA, '__cp-room-a__'), roomRow(roomA2, '__cp-room-a2__')]);
+      assert.deepStrictEqual(used.qiscus.filter(u => !u.sub_agent_id).map(u => u.label), ['__test-cp-agent'], 'the agent\'s own row stays, no room row');
+      assert.strictEqual((await req('PATCH', `/api/rooms/${roomA2}`, { archived: true })).status, 200);
+      const adapter = db.prepare('SELECT adapter FROM actors WHERE id=?').get(A.actorId).adapter;
+      db.prepare("UPDATE actors SET adapter='codex' WHERE id=?").run(A.actorId);
+      try {
+        r = await req('DELETE', '/api/claude-profiles', { machine_id: MA, name: 'gmail' });
+        assert.strictEqual(r.status, 409);
+        assert.deepStrictEqual(byRoom(r.body.used_by), [roomRow(roomA, '__cp-room-a__'), roomRow(roomA2, '__cp-room-a2__', true)]);
+        const usedCodex = (await req('GET', '/api/usage/accounts')).body.machines.find(x => x.machine_id === MA).claude_used_by;
+        assert.ok(!(usedCodex.gmail || []).some(u => u.room_id), 'used by: a room value on another harness is not a run');
+      } finally {
+        db.prepare('UPDATE actors SET adapter=? WHERE id=?').run(adapter, A.actorId);
+        await req('PATCH', `/api/rooms/${roomA2}`, { archived: false });
+      }
+      await setRoom(roomA, A.actorId, null);
+      await setRoom(roomA2, A.actorId, null);
+      r = await req('DELETE', '/api/claude-profiles', { machine_id: MA, name: 'gmail' });
+      assert.ok(!r.body.used_by?.some(u => u.room_id), 'cleared rooms no longer block');
     });
 
     for (const s of sockets) { try { s.close(); } catch {} }

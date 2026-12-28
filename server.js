@@ -3099,6 +3099,36 @@ const server = http.createServer(async (req, res) => {
     return json(res, { ok: true });
   }
 
+  // Claude profile of an agent in one room (task #61). Owner session only, not in lib/agent-scope.js: an
+  // agent reads untrusted content and must not move itself onto another Claude login.
+  const participantPatch = req.method === 'PATCH' && url.pathname.match(/^\/api\/rooms\/(\d+)\/participants\/(\d+)$/);
+  if (participantPatch) {
+    if (!req._authUser) return json(res, { error: 'unauthorized' }, req._scopedAgentId || verifyAgentRequest(req) ? 403 : 401);
+    const roomId = Number(participantPatch[1]);
+    const actorId = Number(participantPatch[2]);
+    const data = parseJsonBody(await readBody(req));
+    if (!data || typeof data !== 'object' || Array.isArray(data)) return json(res, { error: 'Invalid JSON' }, 400);
+    if (!db.prepare('SELECT 1 FROM rooms WHERE id=?').get(roomId)) return json(res, { error: 'room not found' }, 404);
+    const part = db.prepare('SELECT rp.id, a.type, a.adapter FROM room_participants rp JOIN actors a ON a.id=rp.actor_id WHERE rp.room_id=? AND rp.actor_id=?').get(roomId, actorId);
+    if (!part) return json(res, { error: 'participant not found' }, 404);
+    if (!Object.prototype.hasOwnProperty.call(data, 'claude_profile')) return json(res, { error: 'claude_profile is required (null, "default" or a profile name)' }, 400);
+    if (part.type !== 'ai') return json(res, { error: 'claude_profile is only for AI agents' }, 400);
+    if (data.claude_profile === '') return json(res, { error: 'claude_profile must be null, "default" or a profile name' }, 400);
+    const n = normalizeStoredProfile(data.claude_profile, { allowDefault: true });
+    if (n.error) return json(res, { error: n.error }, 400);
+    // null is always accepted, so a value left behind by a harness change or a removed profile can be cleared.
+    if (n.value !== null) {
+      const harness = part.adapter || 'claude';
+      const err = n.value === DEFAULT_CLAUDE_PROFILE
+        ? (harness === 'claude' ? null : `claude_profile is only for the claude harness (this one runs on ${harness})`)
+        : claudeProfileChoiceError(actorId, harness, n.value);
+      if (err) return json(res, { error: err }, 400);
+    }
+    db.prepare('UPDATE room_participants SET claude_profile=? WHERE id=?').run(n.value, part.id);
+    broadcast(roomId, { type: 'participant_updated', room_id: roomId, actor_id: actorId, claude_profile: n.value });
+    return json(res, { ok: true, actor_id: actorId, claude_profile: n.value });
+  }
+
   if (req.method === 'POST' && url.pathname.match(/^\/api\/rooms\/\d+\/sub-agents$/)) {
     const roomId = parseInt(url.pathname.split('/')[3]);
     const data = parseJsonBody(await readBody(req));
@@ -6094,14 +6124,31 @@ function claudeProfileChoiceError(actorId, harness, name) {
   if (names && !names.includes(name)) return `Claude profile "${name}" does not exist on this agent's machine`;
   return null;
 }
-// Agent and sub-agent rows of a machine with their effective Claude profile (claude harness only).
+// Room rows of the Claude profile choice (task #61): `Ara in room "Title"`, archived rooms marked.
+const roomProfileRow = (r, agentName) => ({ actor_id: r.actor_id, sub_agent_id: null, room_id: r.room_id, room_title: r.room_title,
+  label: `${agentName} in room "${r.room_title}"${r.archived_at ? ' (archived)' : ''}` });
+const roomProfilesOfMachineQ = () => db.prepare(`SELECT rp.actor_id, rp.room_id, rp.claude_profile, r.title AS room_title, r.archived_at
+  FROM agent_machines am JOIN room_participants rp ON rp.actor_id=am.actor_id JOIN rooms r ON r.id=rp.room_id
+  WHERE am.machine_id=? AND rp.claude_profile IS NOT NULL ORDER BY r.title COLLATE NOCASE, r.id`);
+// Agent and sub-agent rows of a machine with their effective Claude profile (claude harness only), plus
+// one row per room where the agent has its own value (task #61; a value on another harness is ignored).
 function claudeProfileRuns(machineId) {
   const agents = db.prepare(`SELECT a.id, a.name, a.adapter, a.claude_profile FROM agent_machines am JOIN actors a ON a.id=am.actor_id
     WHERE am.machine_id=? AND a.type='ai' ORDER BY a.name COLLATE NOCASE, a.id`).all(machineId);
+  const roomsByActor = new Map();
+  for (const r of roomProfilesOfMachineQ().all(machineId)) {
+    if (!roomsByActor.has(r.actor_id)) roomsByActor.set(r.actor_id, []);
+    roomsByActor.get(r.actor_id).push(r);
+  }
   const out = [];
   for (const a of agents) {
     const agentHarness = a.adapter || 'claude';
-    if (agentHarness === 'claude') out.push({ actor_id: a.id, sub_agent_id: null, label: a.name, profile: effectiveClaudeProfile(a.claude_profile, null), stored: a.claude_profile });
+    if (agentHarness === 'claude') {
+      out.push({ actor_id: a.id, sub_agent_id: null, label: a.name, profile: effectiveClaudeProfile(a.claude_profile, null), stored: a.claude_profile });
+      for (const r of roomsByActor.get(a.id) || []) {
+        out.push({ ...roomProfileRow(r, a.name), profile: effectiveClaudeProfile(a.claude_profile, null, r.claude_profile), stored: r.claude_profile });
+      }
+    }
     for (const sa of db.prepare('SELECT id, label, harness, claude_profile FROM sub_agents WHERE parent_actor_id=? ORDER BY label').all(a.id)) {
       if ((sa.harness || agentHarness) !== 'claude') continue;
       out.push({ actor_id: a.id, sub_agent_id: sa.id, label: `${a.name}/${sa.label}`, profile: effectiveClaudeProfile(a.claude_profile, sa), stored: sa.claude_profile });
@@ -6112,15 +6159,23 @@ function claudeProfileRuns(machineId) {
 // used_by per profile of a machine (Accounts & limits), the default profile included.
 function claudeProfileUsage(machineId) {
   const used = {};
-  for (const r of claudeProfileRuns(machineId)) (used[r.profile] ||= []).push({ actor_id: r.actor_id, sub_agent_id: r.sub_agent_id, label: r.label });
+  for (const r of claudeProfileRuns(machineId)) {
+    const item = { actor_id: r.actor_id, sub_agent_id: r.sub_agent_id, label: r.label };
+    if (r.room_id !== undefined) Object.assign(item, { room_id: r.room_id, room_title: r.room_title });
+    (used[r.profile] ||= []).push(item);
+  }
   return used;
 }
-// Rows that SELECT a named profile (stored value, not inherited): removing the profile is refused while any exist.
+// Rows that SELECT a named profile (stored value, not inherited): removing the profile is refused while any
+// exist. Room values count whatever the harness, archived rooms included (task #61).
 function claudeProfileSelections(machineId, name) {
   const sel = [];
-  const agents = db.prepare(`SELECT a.id, a.name, a.claude_profile FROM agent_machines am JOIN actors a ON a.id=am.actor_id WHERE am.machine_id=? AND a.type='ai'`).all(machineId);
+  const agents = db.prepare(`SELECT a.id, a.name, a.claude_profile FROM agent_machines am JOIN actors a ON a.id=am.actor_id
+    WHERE am.machine_id=? AND a.type='ai' ORDER BY a.name COLLATE NOCASE, a.id`).all(machineId);
+  const rooms = roomProfilesOfMachineQ().all(machineId).filter(r => r.claude_profile === name);
   for (const a of agents) {
     if (a.claude_profile === name) sel.push({ actor_id: a.id, sub_agent_id: null, label: a.name });
+    for (const r of rooms) if (r.actor_id === a.id) sel.push(roomProfileRow(r, a.name));
     for (const sa of db.prepare('SELECT id, label FROM sub_agents WHERE parent_actor_id=? AND claude_profile=?').all(a.id, name)) {
       sel.push({ actor_id: a.id, sub_agent_id: sa.id, label: `${a.name}/${sa.label}` });
     }
@@ -9102,9 +9157,14 @@ async function triggerAiResponse(roomId, ai, prompt, replyTo, attachments = [], 
   const roomRow2 = db.prepare('SELECT model, model_config, model_tiers FROM rooms WHERE id=?').get(roomId);
   const roomModel = roomRow2?.model || null;
   const effectiveHarness = subAgent?.harness || ai.adapter || 'claude';
-  // Claude profile (task #59): sub-agent → parent agent → default; only for the claude harness.
+  // Claude profile (tasks #59, #61): sub-agent → the parent agent's value in THIS room → agent → default;
+  // only for the claude harness. Read by (room, actor), the UNIQUE pair, so the room value can never
+  // come from another room's participant row.
   const claudeProfile = effectiveHarness === 'claude'
-    ? effectiveClaudeProfile(db.prepare('SELECT claude_profile FROM actors WHERE id=?').get(ai.actor_id)?.claude_profile, subAgent)
+    ? effectiveClaudeProfile(
+      db.prepare('SELECT claude_profile FROM actors WHERE id=?').get(ai.actor_id)?.claude_profile,
+      subAgent,
+      db.prepare('SELECT claude_profile FROM room_participants WHERE room_id=? AND actor_id=?').get(roomId, ai.actor_id)?.claude_profile ?? null)
     : null;
 
   let modelBaseUrl, modelApiKeys, modelToolsSupported, runPlatform;
@@ -9695,20 +9755,20 @@ function reauthLinkBubble(roomId, content) {
 }
 
 // Distinct Claude logins (machine, effective profile) of a room: its claude agents and enabled linked
-// sub-agents; `label` narrows to one agent name or sub-agent label. → [{ machine_id, hostname, profile, labels }]
+// sub-agents, with the agent's value in this room (task #61); `label` narrows to one agent name or sub-agent label. → [{ machine_id, hostname, profile, labels }]
 function roomClaudeTargets(roomId, label = null) {
   const lc = label ? label.toLowerCase() : null;
-  const agents = db.prepare(`SELECT a.id, a.name, a.adapter, a.claude_profile FROM room_participants rp JOIN actors a ON a.id=rp.actor_id
+  const agents = db.prepare(`SELECT a.id, a.name, a.adapter, a.claude_profile, rp.claude_profile AS room_profile FROM room_participants rp JOIN actors a ON a.id=rp.actor_id
     WHERE rp.room_id=? AND a.type='ai' ORDER BY a.name COLLATE NOCASE, a.id`).all(roomId);
   const subs = db.prepare(`SELECT sa.id, sa.label, sa.harness, sa.claude_profile, sa.parent_actor_id FROM room_sub_agents rsa
     JOIN sub_agents sa ON sa.id=rsa.sub_agent_id WHERE rsa.room_id=? AND sa.enabled=1 ORDER BY sa.label`).all(roomId);
   const runs = [];
   for (const a of agents) {
     const harness = a.adapter || 'claude';
-    if (harness === 'claude' && (!lc || a.name.toLowerCase() === lc)) runs.push({ actorId: a.id, label: a.name, profile: effectiveClaudeProfile(a.claude_profile, null) });
+    if (harness === 'claude' && (!lc || a.name.toLowerCase() === lc)) runs.push({ actorId: a.id, label: a.name, profile: effectiveClaudeProfile(a.claude_profile, null, a.room_profile) });
     for (const sa of subs.filter(x => x.parent_actor_id === a.id)) {
       if ((sa.harness || harness) !== 'claude' || (lc && sa.label.toLowerCase() !== lc)) continue;
-      runs.push({ actorId: a.id, label: sa.label, profile: effectiveClaudeProfile(a.claude_profile, sa) });
+      runs.push({ actorId: a.id, label: sa.label, profile: effectiveClaudeProfile(a.claude_profile, sa, a.room_profile) });
     }
   }
   const targets = new Map();

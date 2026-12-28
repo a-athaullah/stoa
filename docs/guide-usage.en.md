@@ -685,15 +685,15 @@ You can also trigger sign-in manually from any room:
 4. After authorizing, the browser shows a code — enter it in the sign-in dialog, or paste it in chat as `REAUTH:<code>`. If multiple logins are waiting in the room, use `REAUTH:<profile>:<code>` to route it to the correct one.
 5. A confirmation bubble appears and the agent resumes normally.
 
-**Sign out:** type `/logout` (optionally `@Label`) in any room to sign out that Claude profile from the agent machine. All agents and sub-agents on that machine that use that profile are affected. `/logout` runs on the agent machine — it removes the account from the agent, not from your browser.
+**Sign out:** type `/logout` (optionally `@Label`) in any room to sign out that Claude profile from the agent machine. Both commands use the effective Claude profile for that room (sub-agent's explicit setting → room setting → agent setting → machine default). All agents and sub-agents on that machine that use that profile are affected. `/logout` runs on the agent machine — it removes the account from the agent, not from your browser.
 
-**Switching accounts after a usage limit:** when a Claude run stops with a usage limit, sign in to another account from that profile's card in **Accounts & limits**, or type `/reauth`. Then send your next message — it continues the same session on the new login, with no restart. Note that *re-signing in* to the same profile resumes the existing session; *changing* the profile selection for an agent starts a new session.
+**Switching accounts after a usage limit:** when a Claude run stops with a usage limit, sign in to another account from that profile's card in **Accounts & limits**, or type `/reauth`. Then send your next message — it continues the same session on the new login, with no restart. Note that *re-signing in* to the same profile resumes the existing session; *changing* the profile selection for an agent starts a new session, and changing the room-level profile starts a new session in that room only.
 
 The sign-in code is never stored in the database, logs, or broadcasts — it goes directly to the CLI's standard input.
 
 ### Claude Profiles
 
-A **Claude profile** lets you configure multiple Claude accounts on one machine — for example, a personal account and a work account — and assign each agent or sub-agent to its own account.
+A **Claude profile** lets you configure multiple Claude accounts on one machine — for example, a personal account and a work account — and assign each agent, sub-agent, or room to its own account.
 
 **Adding a profile:**
 
@@ -707,7 +707,7 @@ A **Claude profile** lets you configure multiple Claude accounts on one machine 
 
 - Max **10 profiles per machine**.
 - Each profile has its **own settings, `CLAUDE.md`, skills, MCP servers, and session history** — nothing is copied from the default profile. The default profile's `~/.claude` folder is never touched by another profile.
-- **Remove profile** is only available on named profiles (not the default). It is refused while any agent or sub-agent is still configured to use that profile — the UI shows which ones. Removing a profile deletes only its registry entry — the folder and login are untouched.
+- **Remove profile** is only available on named profiles (not the default). It is refused while any agent, sub-agent, or room (including archived rooms) is still configured to use that profile — the UI shows which ones, including the room name for room-level selections. Removing a profile deletes only its registry entry — the folder and login are untouched.
 - A profile that is missing, has an invalid folder, or is not logged in causes the run to fail with a clear error message naming the profile and machine. Stoa **never silently falls back** to the default account.
 
 **Choosing a profile per agent:**
@@ -717,6 +717,20 @@ In **Settings > AI Agent → Agent card**, a **Claude profile** dropdown appears
 **Choosing a profile per sub-agent:**
 
 In the sub-agent editor, the same **Claude profile** dropdown is available with an additional `inherit (<parent profile>)` option (the default). Choose `default` to force the machine's default login even when the parent uses a named profile; choose a named profile to run this sub-agent under a specific account.
+
+**Choosing a profile per room:**
+
+In the **Agents panel** (click the users icon in the right sidebar to open it), under the **Participants** section, each AI participant on the Claude harness shows a compact **Claude profile** select: `inherit (<agent's profile>)`, `default`, or a named profile. This room-level value overrides the agent's own setting — but only for that room.
+
+- `inherit` (default) — uses the agent's own profile setting.
+- `default` — forces the machine's default login for this agent in this room, even if the agent has a named profile.
+- A named profile — runs this agent under that account in this room only.
+
+A stored name that is no longer on the machine shows as `<name> (missing)`. The select is also shown for a non-Claude agent when a room value is stored, so it can be cleared. The select is disabled while saving; on error the previous value is restored and the error appears in a toast.
+
+A hint below the select explains: applies to this room only; changing it starts a new session here; sub-agents on `inherit` follow it. Changing the room-level profile does not remove old sessions and does not affect other rooms.
+
+**Effective profile priority:** sub-agent's explicit value → room value of the parent agent → agent's own value → machine default. The `inherit` option in the sub-agent editor shows the parent agent's profile; a room setting overrides it in that room.
 
 ### Login Session Health
 
@@ -896,7 +910,7 @@ The **Agents panel** is a right sidebar popover for viewing and managing room pa
 
 ### Participants
 
-Lists all agents currently in the room — each row shows the agent's avatar, name, type (AI or human), and live **online / offline status**.
+Lists all agents currently in the room — each row shows the agent's avatar, name, type (AI or human), and live **online / offline status**. For AI agents on the Claude harness, a **Claude profile** select appears below the name — see [Claude Profiles](#claude-profiles).
 
 To add a new agent, use the **Add Agent** form at the bottom of the section: pick an available agent from the dropdown, select its **working directory**, and click **Add Agent**. Only agents not already in the room are listed.
 
@@ -1928,7 +1942,7 @@ All figures are read-only and refresh whenever you reopen the tab or change the 
 
 One card is shown per machine (not per agent). Each card displays the hostname, platform (macOS, Linux, Windows), and online/offline status.
 
-**Claude profiles** — inside the machine card, one profile card is shown for each Claude profile (default plus any named profiles). Each profile card shows the profile name, signed-in email, organization, plan, authentication method, and which agents and sub-agents are using that profile. Below those, usage-limit meters display a label (for example "5-hour session" or "Weekly"), the percentage used, a bar, and the time remaining until reset. The bar is neutral below 70%, amber from 70–89%, and red at 90% and above; if Anthropic marks a window with a warning, the bar is at minimum amber regardless of the percentage; if a window has been exhausted, the bar is red regardless of the percentage. When a limit is reached, a "Limit reached · resets HH:MM" note appears (tooltip shows the full timestamp). If extra usage applies, the panel shows "Extra usage in use" or "Extra usage off" (reason in tooltip). Each profile card has **Sign in**, **Sign in again**, or **Sign out** (with confirmation) and **Remove profile** buttons. Sign in and sign out for the default profile work with any online agent; managing named profiles (Add / Remove) requires a newer agent on that machine that supports Claude profiles. An **Add Claude profile** button appears at the bottom of the Claude section.
+**Claude profiles** — inside the machine card, one profile card is shown for each Claude profile (default plus any named profiles). Each profile card shows the profile name, signed-in email, organization, plan, authentication method, and which agents, sub-agents, and rooms are using that profile. Below those, usage-limit meters display a label (for example "5-hour session" or "Weekly"), the percentage used, a bar, and the time remaining until reset. The bar is neutral below 70%, amber from 70–89%, and red at 90% and above; if Anthropic marks a window with a warning, the bar is at minimum amber regardless of the percentage; if a window has been exhausted, the bar is red regardless of the percentage. When a limit is reached, a "Limit reached · resets HH:MM" note appears (tooltip shows the full timestamp). If extra usage applies, the panel shows "Extra usage in use" or "Extra usage off" (reason in tooltip). Each profile card has **Sign in**, **Sign in again**, or **Sign out** (with confirmation) and **Remove profile** buttons. Sign in and sign out for the default profile work with any online agent; managing named profiles (Add / Remove) requires a newer agent on that machine that supports Claude profiles. An **Add Claude profile** button appears at the bottom of the Claude section.
 
 **Codex** — a single panel shows Codex account and limits side by side with Claude (stacked on mobile). It is unaffected by Claude profiles.
 
