@@ -685,15 +685,15 @@ You can also trigger sign-in manually from any room:
 4. After authorizing, the browser shows a code — enter it in the sign-in dialog, or paste it in chat as `REAUTH:<code>`. If multiple logins are waiting in the room, use `REAUTH:<profile>:<code>` to route it to the correct one.
 5. A confirmation bubble appears and the agent resumes normally.
 
-**Sign out:** type `/logout` (optionally `@Label`) in any room to sign out that Claude profile from the agent machine. All agents and sub-agents on that machine that use that profile are affected. `/logout` runs on the agent machine — it removes the account from the agent, not from your browser.
+**Sign out:** type `/logout` (optionally `@Label`) in any room to sign out that Claude profile from the agent machine. Both commands use the effective Claude profile for that room (room setting → agent setting → machine default). All agents and sub-agents on that machine that use that profile are affected. `/logout` runs on the agent machine — it removes the account from the agent, not from your browser.
 
-**Switching accounts after a usage limit:** when a Claude run stops with a usage limit, sign in to another account from that profile's card in **Accounts & limits**, or type `/reauth`. Then send your next message — it continues the same session on the new login, with no restart. Note that *re-signing in* to the same profile resumes the existing session; *changing* the profile selection for an agent starts a new session.
+**Switching accounts after a usage limit:** when a Claude run stops with a usage limit, sign in to another account from that profile's card in **Accounts & limits**, or type `/reauth`. Then send your next message — it continues the same session on the new login, with no restart. Note that *re-signing in* to the same profile resumes the existing session; *changing* the profile selection for an agent starts a new session, and changing the room-level profile starts a new session in that room only.
 
 The sign-in code is never stored in the database, logs, or broadcasts — it goes directly to the CLI's standard input.
 
 ### Claude Profiles
 
-A **Claude profile** lets you configure multiple Claude accounts on one machine — for example, a personal account and a work account — and assign each agent or sub-agent to its own account.
+A **Claude profile** lets you configure multiple Claude accounts on one machine — for example, a personal account and a work account — and assign each agent, sub-agent, or room to its own account.
 
 **Adding a profile:**
 
@@ -707,7 +707,7 @@ A **Claude profile** lets you configure multiple Claude accounts on one machine 
 
 - Max **10 profiles per machine**.
 - Each profile has its **own settings, `CLAUDE.md`, skills, MCP servers, and session history** — nothing is copied from the default profile. The default profile's `~/.claude` folder is never touched by another profile.
-- **Remove profile** is only available on named profiles (not the default). It is refused while any agent, sub-agent, or room is still configured to use that profile — the UI shows which ones, including the room name for room-level selections. Removing a profile deletes only its registry entry — the folder and login are untouched.
+- **Remove profile** is only available on named profiles (not the default). It is refused while any agent, sub-agent, or room (including archived rooms) is still configured to use that profile — the UI shows which ones, including the room name for room-level selections. Removing a profile deletes only its registry entry — the folder and login are untouched.
 - A profile that is missing, has an invalid folder, or is not logged in causes the run to fail with a clear error message naming the profile and machine. Stoa **never silently falls back** to the default account.
 
 **Choosing a profile per agent:**
@@ -720,7 +720,7 @@ In the sub-agent editor, the same **Claude profile** dropdown is available with 
 
 **Choosing a profile per room:**
 
-Open the **Participants popover** from the room sidebar. Under each AI participant on the Claude harness, a compact **Claude profile** select appears: `inherit (<agent's profile>)`, `default`, or a named profile. This room-level value overrides the agent's own setting — but only for that room.
+In the **Agents panel** (click the users icon in the right sidebar to open it), under the **Participants** section, each AI participant on the Claude harness shows a compact **Claude profile** select: `inherit (<agent's profile>)`, `default`, or a named profile. This room-level value overrides the agent's own setting — but only for that room.
 
 - `inherit` (default) — uses the agent's own profile setting.
 - `default` — forces the machine's default login for this agent in this room, even if the agent has a named profile.
@@ -728,9 +728,9 @@ Open the **Participants popover** from the room sidebar. Under each AI participa
 
 A stored name that is no longer on the machine shows as `<name> (missing)`. The select is also shown for a non-Claude agent when a room value is stored, so it can be cleared. The select is disabled while saving; on error the previous value is restored and the error appears in a toast.
 
-A hint in the popover explains: this setting applies to this room only; changing it starts a new session here; sub-agents on `inherit` follow this room setting.
+A hint below the select explains: applies to this room only; changing it starts a new session here; sub-agents on `inherit` follow it. Changing the room-level profile does not remove old sessions and does not affect other rooms.
 
-**Effective profile priority:** sub-agent's explicit value → room value of the parent agent → agent's own value → machine default. When listing sub-agent profiles without a room context (for example in the sub-agent editor), "without a room setting" is shown instead of a resolved effective value.
+**Effective profile priority:** sub-agent's explicit value → room value of the parent agent → agent's own value → machine default. The `inherit` option in the sub-agent editor shows the parent agent's profile; a room setting overrides it in that room.
 
 ### Login Session Health
 
@@ -910,7 +910,7 @@ The **Agents panel** is a right sidebar popover for viewing and managing room pa
 
 ### Participants
 
-Lists all agents currently in the room — each row shows the agent's avatar, name, type (AI or human), and live **online / offline status**.
+Lists all agents currently in the room — each row shows the agent's avatar, name, type (AI or human), and live **online / offline status**. For AI agents on the Claude harness, a **Claude profile** select appears below the name — see [Choosing a profile per room](#choosing-a-profile-per-room).
 
 To add a new agent, use the **Add Agent** form at the bottom of the section: pick an available agent from the dropdown, select its **working directory**, and click **Add Agent**. Only agents not already in the room are listed.
 

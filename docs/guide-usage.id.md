@@ -686,15 +686,15 @@ Kamu juga bisa memicu sign-in secara manual dari room mana saja:
 4. Setelah otorisasi, browser menampilkan code — masukkan di dialog sign-in, atau paste di chat sebagai `REAUTH:<code>`. Jika beberapa login sedang menunggu di room, gunakan `REAUTH:<profil>:<code>` untuk mengarahkannya ke yang tepat.
 5. Konfirmasi bubble muncul dan agent kembali aktif normal.
 
-**Logout:** ketik `/logout` (opsional `@Label`) di room mana saja untuk keluar dari profil Claude tersebut dari mesin agent. Semua agent dan sub-agent di mesin itu yang memakai profil tersebut akan terpengaruh. `/logout` berjalan di mesin agent — menghapus akun dari agent, bukan dari browser kamu.
+**Logout:** ketik `/logout` (opsional `@Label`) di room mana saja untuk keluar dari profil Claude tersebut dari mesin agent. Kedua perintah menggunakan profil Claude yang berlaku di room itu (pengaturan room → pengaturan agent → default mesin). Semua agent dan sub-agent di mesin itu yang memakai profil tersebut akan terpengaruh. `/logout` berjalan di mesin agent — menghapus akun dari agent, bukan dari browser kamu.
 
-**Ganti akun setelah kena limit:** saat run Claude berhenti karena limit, login ke akun lain dari kartu profil tersebut di **Accounts & limits**, atau ketik `/reauth`. Lalu kirim pesan berikutnya — sesi yang sama dilanjutkan dengan login baru, tanpa restart. Perlu diingat: *login ulang* ke profil yang sama melanjutkan sesi yang ada; *mengganti pilihan profil* agent memulai sesi baru.
+**Ganti akun setelah kena limit:** saat run Claude berhenti karena limit, login ke akun lain dari kartu profil tersebut di **Accounts & limits**, atau ketik `/reauth`. Lalu kirim pesan berikutnya — sesi yang sama dilanjutkan dengan login baru, tanpa restart. Perlu diingat: *login ulang* ke profil yang sama melanjutkan sesi yang ada; *mengganti pilihan profil* agent memulai sesi baru; mengganti profil di level room memulai sesi baru hanya di room itu.
 
 Code sign-in tidak pernah disimpan di database, log, atau broadcast — langsung dikirim ke standard input CLI.
 
 ### Profil Claude
 
-**Profil Claude** memungkinkan kamu mengonfigurasi beberapa akun Claude di satu mesin — misalnya akun pribadi dan akun kerja — dan menetapkan setiap agent atau sub-agent ke akun masing-masing.
+**Profil Claude** memungkinkan kamu mengonfigurasi beberapa akun Claude di satu mesin — misalnya akun pribadi dan akun kerja — dan menetapkan setiap agent, sub-agent, atau room ke akun masing-masing.
 
 **Menambah profil:**
 
@@ -708,7 +708,7 @@ Code sign-in tidak pernah disimpan di database, log, atau broadcast — langsung
 
 - Maks **10 profil per mesin**.
 - Setiap profil memiliki **pengaturan sendiri, `CLAUDE.md`, skills, MCP server, dan riwayat sesi** — tidak ada yang disalin dari profil default. Folder `~/.claude` profil default tidak pernah disentuh profil lain.
-- **Remove profile** hanya tersedia untuk profil bernama (bukan default). Ditolak selama masih ada agent, sub-agent, atau room yang dikonfigurasi memakai profil itu — UI menampilkan siapa saja yang memakainya, termasuk nama room untuk pilihan di level room. Menghapus profil hanya menghapus entri registry-nya — folder dan login tidak tersentuh.
+- **Remove profile** hanya tersedia untuk profil bernama (bukan default). Ditolak selama masih ada agent, sub-agent, atau room (termasuk room yang diarsipkan) yang dikonfigurasi memakai profil itu — UI menampilkan siapa saja yang memakainya, termasuk nama room untuk pilihan di level room. Menghapus profil hanya menghapus entri registry-nya — folder dan login tidak tersentuh.
 - Profil yang hilang, foldernya tidak valid, atau belum login akan menyebabkan run gagal dengan pesan error yang jelas menyebut profil dan mesin. Stoa **tidak pernah diam-diam beralih** ke akun default.
 
 **Memilih profil per agent:**
@@ -721,7 +721,7 @@ Di editor sub-agent, dropdown **Claude profile** yang sama tersedia dengan opsi 
 
 **Memilih profil per room:**
 
-Buka **popover Participants** dari sidebar room. Di bawah setiap peserta AI pada harness Claude, muncul select **Claude profile** ringkas: `inherit (<profil agent>)`, `default`, atau profil bernama. Nilai di level room ini menggantikan pengaturan agent itu sendiri — hanya untuk room tersebut.
+Di **Panel Agents** (klik ikon users di right sidebar untuk membukanya), bagian **Participants**, setiap peserta AI pada harness Claude menampilkan select **Claude profile** ringkas: `inherit (<profil agent>)`, `default`, atau profil bernama. Nilai di level room ini menggantikan pengaturan agent itu sendiri — hanya untuk room tersebut.
 
 - `inherit` (default) — menggunakan pengaturan profil agent itu sendiri.
 - `default` — memaksa login default mesin untuk agent ini di room ini, meski agent memiliki profil bernama.
@@ -729,9 +729,9 @@ Buka **popover Participants** dari sidebar room. Di bawah setiap peserta AI pada
 
 Nama yang tersimpan tapi sudah tidak ada di mesin ditampilkan sebagai `<nama> (missing)`. Select juga ditampilkan untuk agent non-Claude bila ada nilai room yang tersimpan, agar bisa dihapus. Select dinonaktifkan saat menyimpan; jika error, nilai sebelumnya dikembalikan dan error ditampilkan sebagai toast.
 
-Petunjuk di popover: pengaturan ini hanya berlaku di room ini; mengubahnya akan memulai sesi baru di sini; sub-agent dengan `inherit` akan mengikuti pengaturan room ini.
+Petunjuk di bawah select: hanya berlaku di room ini; mengubahnya akan memulai sesi baru di sini; sub-agent dengan `inherit` mengikutinya. Mengganti profil room tidak menghapus sesi lama dan tidak memengaruhi room lain.
 
-**Urutan prioritas profil efektif:** nilai eksplisit sub-agent → nilai room dari agent induk → nilai agent itu sendiri → default mesin. Saat mencantumkan profil sub-agent tanpa konteks room (misalnya di editor sub-agent), ditampilkan "without a room setting" alih-alih nilai efektif yang sudah diselesaikan.
+**Urutan prioritas profil efektif:** nilai eksplisit sub-agent → nilai room dari agent induk → nilai agent itu sendiri → default mesin. Opsi `inherit` di editor sub-agent menampilkan profil agent induk; pengaturan room menggantikannya di room tersebut.
 
 ### Kesehatan Sesi Login
 
@@ -911,7 +911,7 @@ Workspace bekerja dengan agent lokal maupun remote. Untuk agent remote, operasi 
 
 ### Participants
 
-Menampilkan semua agent yang ada di room — setiap baris menampilkan avatar, nama, tipe (AI atau human), dan status **online / offline** secara langsung.
+Menampilkan semua agent yang ada di room — setiap baris menampilkan avatar, nama, tipe (AI atau human), dan status **online / offline** secara langsung. Untuk agent AI pada harness Claude, select **Claude profile** muncul di bawah nama — lihat [Memilih profil per room](#memilih-profil-per-room).
 
 Untuk menambah agent baru, gunakan form **Add Agent** di bagian bawah section: pilih agent dari dropdown, pilih **working directory**-nya, lalu klik **Add Agent**. Hanya agent yang belum ada di room yang ditampilkan.
 
