@@ -680,14 +680,14 @@ If a Claude run ends with an authentication error, the error bubble shows a **"S
 You can also trigger sign-in manually from any room:
 
 1. Type `/reauth` (optionally add `@Label` to target a specific agent or sub-agent: `/reauth @Label`).
-2. If the room has more than one Claude agent or sub-agent running different profiles, Stoa shows a **target picker** — select the one you want to sign in.
-3. A clickable authorization link appears in chat. Open it on any device and authorize with your Anthropic account.
-4. After authorizing, the browser shows a code — paste it in chat as `REAUTH:<code>`. If multiple logins are waiting in the room, use `REAUTH:<profile>:<code>` to route it to the correct one.
+2. If the room has more than one distinct combination of machine and Claude profile among its Claude agents and sub-agents, Stoa shows a **target picker** — select the one you want to sign in. The same picker appears for `/logout`.
+3. A clickable authorization link appears in chat. The sign-in dialog also opens automatically in the browser tab showing that room — you can enter the code there. Authorize with your Anthropic account on any device.
+4. After authorizing, the browser shows a code — enter it in the sign-in dialog, or paste it in chat as `REAUTH:<code>`. If multiple logins are waiting in the room, use `REAUTH:<profile>:<code>` to route it to the correct one.
 5. A confirmation bubble appears and the agent resumes normally.
 
-**Sign out:** type `/logout` (optionally `@Label`) in any room to sign out that agent's current Claude profile from the agent machine. `/logout` runs on the agent machine — it removes the account from the agent, not from your browser.
+**Sign out:** type `/logout` (optionally `@Label`) in any room to sign out that Claude profile from the agent machine. All agents and sub-agents on that machine that use that profile are affected. `/logout` runs on the agent machine — it removes the account from the agent, not from your browser.
 
-**Switching accounts after a usage limit:** when a Claude run stops with a usage limit error, sign in to another account via **Accounts & limits** or the **Sign in again** button on the failed message, then send your next message — it continues the same session on the new login with no restart.
+**Switching accounts after a usage limit:** when a Claude run stops with a usage limit, sign in to another account from that profile's card in **Accounts & limits**, or type `/reauth`. Then send your next message — it continues the same session on the new login, with no restart. Note that *re-signing in* to the same profile resumes the existing session; *changing* the profile selection for an agent starts a new session.
 
 The sign-in code is never stored in the database, logs, or broadcasts — it goes directly to the CLI's standard input.
 
@@ -698,16 +698,16 @@ A **Claude profile** lets you configure multiple Claude accounts on one machine 
 **Adding a profile:**
 
 1. Open **Settings > Usage > Accounts & limits**.
-2. On a machine card, click **Add profile**.
-3. Enter a **profile name** (letters, digits, hyphens, underscores; must start with a letter or digit; max 32 characters).
-4. Optionally enter a **folder path** where this profile's settings are stored. The folder must be inside your home directory, not inside or above the default `~/.claude` folder. If you leave it blank, `~/.claude-<name>` is used. An existing non-empty folder must already look like a Claude config directory.
-5. Click **Add**, then sign in to the new profile.
+2. On a machine card, click **Add Claude profile**.
+3. Enter a **Name** (lowercase letters, digits, hyphens, underscores; must start with a lowercase letter or digit; `default` is reserved; max 32 characters).
+4. Optionally enter a **Folder (optional)** path where this profile's settings are stored. The folder must be inside your home directory, not inside or above the default `~/.claude` folder, and must not overlap with another profile's folder. Symlinks that lead outside the home directory are rejected. If you leave it blank, `~/.claude-<name>` is used. An existing non-empty folder must already look like a Claude config directory.
+5. Click **Add and sign in** — the sign-in dialog opens immediately.
 
 **Profile rules:**
 
 - Max **10 profiles per machine**.
 - Each profile has its **own settings, `CLAUDE.md`, skills, MCP servers, and session history** — nothing is copied from the default profile. The default profile's `~/.claude` folder is never touched by another profile.
-- Removing a profile deletes only its registry entry — the folder and login are untouched.
+- **Remove profile** is only available on named profiles (not the default). It is refused while any agent or sub-agent is still configured to use that profile — the UI shows which ones. Removing a profile deletes only its registry entry — the folder and login are untouched.
 - A profile that is missing, has an invalid folder, or is not logged in causes the run to fail with a clear error message naming the profile and machine. Stoa **never silently falls back** to the default account.
 
 **Choosing a profile per agent:**
@@ -1928,7 +1928,7 @@ All figures are read-only and refresh whenever you reopen the tab or change the 
 
 One card is shown per machine (not per agent). Each card displays the hostname, platform (macOS, Linux, Windows), and online/offline status.
 
-**Claude profiles** — inside the machine card, one profile card is shown for each Claude profile (default plus any named profiles). Each profile card shows the profile name, signed-in email, organization, plan, authentication method, and which agents and sub-agents are using that profile. Below those, usage-limit meters display a label (for example "5-hour session" or "Weekly"), the percentage used, a bar, and the time remaining until reset. The bar is neutral below 70%, amber from 70–89%, and red at 90% and above; if Anthropic marks a window with a warning, the bar is at minimum amber regardless of the percentage; if a window has been exhausted, the bar is red regardless of the percentage. When a limit is reached, a "Limit reached · resets HH:MM" note appears (tooltip shows the full timestamp). If extra usage applies, the panel shows "Extra usage in use" or "Extra usage off" (reason in tooltip). Each profile card has **Sign in**, **Sign in again**, or **Sign out** (with confirmation) and **Remove profile** buttons. Sign in and sign out for the default profile work with any online agent; managing named profiles (Add / Remove) requires a newer agent on that machine that supports Claude profiles. An **Add profile** button appears at the bottom of the Claude section.
+**Claude profiles** — inside the machine card, one profile card is shown for each Claude profile (default plus any named profiles). Each profile card shows the profile name, signed-in email, organization, plan, authentication method, and which agents and sub-agents are using that profile. Below those, usage-limit meters display a label (for example "5-hour session" or "Weekly"), the percentage used, a bar, and the time remaining until reset. The bar is neutral below 70%, amber from 70–89%, and red at 90% and above; if Anthropic marks a window with a warning, the bar is at minimum amber regardless of the percentage; if a window has been exhausted, the bar is red regardless of the percentage. When a limit is reached, a "Limit reached · resets HH:MM" note appears (tooltip shows the full timestamp). If extra usage applies, the panel shows "Extra usage in use" or "Extra usage off" (reason in tooltip). Each profile card has **Sign in**, **Sign in again**, or **Sign out** (with confirmation) and **Remove profile** buttons. Sign in and sign out for the default profile work with any online agent; managing named profiles (Add / Remove) requires a newer agent on that machine that supports Claude profiles. An **Add Claude profile** button appears at the bottom of the Claude section.
 
 **Codex** — a single panel shows Codex account and limits side by side with Claude (stacked on mobile). It is unaffected by Claude profiles.
 
