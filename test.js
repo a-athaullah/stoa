@@ -25074,6 +25074,142 @@ async function run() {
     assert.strictEqual(vm.runInContext('uaState.refreshingAll', ctx), false);
   });
 
+  await test('claude profiles UI — sign-in link only on trusted https hosts, sign in again action, used by, manage reason, unreadable profile registry shown, picker from the room socket', async () => {
+    const vm = require('vm');
+    const fs = require('fs');
+    class El {
+      constructor(tag) { this.tagName = tag.toUpperCase(); this.style = {}; this.dataset = {}; this.children = []; this._text = ''; this.attrs = {}; this.on = {}; this.hidden = false; this.disabled = false; this.title = '';
+        const cls = new Set(); this.cls = cls; this.classList = { add: (...c) => c.forEach(x => cls.add(x)), remove: (...c) => c.forEach(x => cls.delete(x)), toggle: (c, on) => (on ?? !cls.has(c)) ? cls.add(c) : cls.delete(c), contains: c => cls.has(c) }; }
+      set className(v) { this.cls.clear(); String(v).split(/\s+/).filter(Boolean).forEach(c => this.classList.add(c)); }
+      get className() { return [...this.cls].join(' '); }
+      appendChild(c) { this.children.push(c); return c; }
+      append(...cs) { cs.forEach(c => this.appendChild(c)); }
+      replaceChildren(...cs) { this.children = []; cs.forEach(c => c.tagName === '#FRAG' ? this.children.push(...c.children) : this.appendChild(c)); }
+      set innerHTML(v) { throw new Error('innerHTML must not be used'); }
+      set textContent(v) { this.children = []; this._text = String(v); }
+      get textContent() { return this._text + this.children.map(c => c.textContent).join(''); }
+      setAttribute(k, v) { this.attrs[k] = String(v); } getAttribute(k) { return this.attrs[k] ?? null; } removeAttribute(k) { delete this.attrs[k]; }
+      addEventListener(t, f) { (this.on[t] ||= []).push(f); }
+      click() { (this.on.click || []).forEach(f => f({ preventDefault() {} })); }
+      contains() { return false; }
+      all(pred, out = []) { if (pred(this)) out.push(this); this.children.forEach(c => c.all && c.all(pred, out)); return out; }
+      byClass(c) { return this.all(n => n.cls.has(c)); }
+    }
+    const host = new El('div');
+    const ctx = { console, Date, Math, Number, String, Map, Set, URL, JSON,
+      document: { createElement: t => new El(t), createElementNS: (ns, t) => new El(t), createTextNode: t => Object.assign(new El('#text'), { textContent: t }),
+        createDocumentFragment: () => new El('#frag'), getElementById: id => id === 'usage-accounts-panel' ? host : null, querySelector: () => null, querySelectorAll: () => [], addEventListener() {} },
+      localStorage: { getItem: () => null, setItem() {} }, setInterval: () => 1, clearInterval() {}, setTimeout: () => 1, clearTimeout() {},
+      settingsOpen: false, currentRoomId: 7, showLogin() {}, showToast() {}, makeAvatar: (name, color, url) => new El(url ? 'img' : 'span') };
+    vm.createContext(ctx);
+    for (const f of ['usage.js', 'usage-accounts.js', 'claude-login.js']) vm.runInContext(fs.readFileSync(path.join(__dirname, 'public/js/settings', f), 'utf8'), ctx);
+
+    // Sign-in link: https on claude.com / claude.ai / platform.claude.com only, no userinfo, no port.
+    const safe = vm.runInContext('clSafeUrl', ctx);
+    assert.strictEqual(safe('https://claude.ai/oauth/authorize?code=true&state=x'), 'https://claude.ai/oauth/authorize?code=true&state=x');
+    assert.strictEqual(safe('https://claude.com/cai/oauth/authorize?x=1'), 'https://claude.com/cai/oauth/authorize?x=1');
+    assert.strictEqual(safe('https://platform.claude.com/oauth/code'), 'https://platform.claude.com/oauth/code');
+    for (const bad of ['http://claude.ai/oauth', 'https://evil.example/oauth', 'https://claude.ai.evil.example/oauth', 'https://evilclaude.ai/x', 'https://x.claude.ai/oauth',
+      'https://user:pw@claude.ai/oauth', 'https://user@claude.ai/oauth', 'https://claude.ai:8443/oauth', 'https://claude.ai:443x/oauth', 'javascript:alert(1)', 'claude.ai/oauth', '', null, 42]) {
+      assert.strictEqual(safe(bad), null, `rejected: ${bad}`);
+    }
+    const norm = vm.runInContext('clNormalize', ctx);
+    assert.strictEqual(norm({ login: { id: 'a1', state: 'url', url: 'https://claude.ai:8443/oauth' } }).url, null, 'a login update with a port never yields a link');
+    assert.strictEqual(norm({ login: { id: 'a1', state: 'url', url: 'https://claude.ai/oauth' } }).url, 'https://claude.ai/oauth', 'broadcast shape { login } is read');
+
+    // "Sign in again" on a failed run: needs claude_auth with a machine, a valid profile name; text only.
+    const build = vm.runInContext('buildClaudeAuthAction', ctx);
+    vm.runInContext('clStartLogin = t => __starts.push(t)', Object.assign(ctx, { __starts: [] }));
+    const evilHost = '<img src=x onerror=alert(1)>';
+    const act = build(JSON.stringify({ exit_reason: 'error', claude_auth: { profile: 'qiscus', machine_id: 'm1', hostname: evilHost } }), 3);
+    assert.ok(act && act.cls.has('cl-auth-action'));
+    assert.strictEqual(act.byClass('cl-auth-text')[0].textContent, `Profile “qiscus” on ${evilHost} needs a new sign-in.`, 'hostname rendered as literal text');
+    const btn = act.byClass('cl-auth-btn')[0];
+    assert.strictEqual(btn.textContent, 'Sign in again');
+    btn.click();
+    assert.strictEqual(JSON.stringify(ctx.__starts[0]), JSON.stringify({ machine_id: 'm1', profile: 'qiscus', hostname: evilHost, room_id: 3 }));
+    build({ claude_auth: { machine_id: 'm1' } }, null).byClass('cl-auth-btn')[0].click();
+    assert.strictEqual(JSON.stringify(ctx.__starts[1]), JSON.stringify({ machine_id: 'm1', profile: 'default', hostname: '', room_id: 7 }), 'no profile = default, no room id = the open room');
+    for (const meta of [null, '', 'not json', '{}', { exit_reason: 'error' }, { claude_auth: { profile: 'qiscus' } }, { claude_auth: { profile: 'qiscus', machine_id: '' } },
+      { claude_auth: { profile: '../etc', machine_id: 'm1' } }, { claude_auth: { profile: 'Bad Name', machine_id: 'm1' } }]) {
+      assert.strictEqual(build(meta, 1), null, `no action for ${JSON.stringify(meta)}`);
+    }
+
+    // Accounts card: used by per profile, manage_reason on disabled actions, registry error as text.
+    const acct = (email) => ({ installed: true, version: '2.1.0', logged_in: true, account: { email, org_name: null, plan: 'max', auth_method: 'claude.ai' }, limits_status: 'not_applicable', limits: [], credits: null, error: null });
+    const evilErr = '<b>x</b> .stoa/claude-profiles.json is not valid JSON';
+    const data = { machines: [
+      { machine_id: 'm-a', hostname: 'aa-mac', platform: 'darwin', online: true, probed_at: new Date().toISOString(),
+        harnesses: { claude: acct('me@x.com'), codex: null }, agents: [],
+        claude_profiles: [{ name: 'qiscus', config_dir: '~/.claude-qiscus', status: 'ok', claude: acct('work@x.com') }, { name: 'gone', config_dir: '~/.claude-gone', status: 'missing', claude: null }],
+        claude_used_by: { default: [{ actor_id: 2, sub_agent_id: null, label: 'Ara' }, { actor_id: 2, sub_agent_id: 5, label: 'Ara/Sofia' }], qiscus: [{ actor_id: 3, sub_agent_id: null, label: evilHost }], gone: [] },
+        can_manage: true, manage_reason: null, claude_profiles_error: null },
+      { machine_id: 'm-b', hostname: 'bb-linux', platform: 'linux', online: true, probed_at: new Date().toISOString(),
+        harnesses: { claude: acct('ops@x.com'), codex: null }, agents: [],
+        claude_profiles: [], claude_used_by: { default: [] }, can_manage: true, manage_reason: null, claude_profiles_error: evilErr },
+      { machine_id: 'm-c', hostname: 'cc-off', platform: 'linux', online: false, probed_at: new Date().toISOString(),
+        harnesses: { claude: acct('off@x.com'), codex: null }, agents: [],
+        claude_profiles: [{ name: 'side', config_dir: '~/.claude-side', status: 'ok', claude: acct('side@x.com') }], claude_used_by: { default: [], side: [] }, can_manage: false, manage_reason: 'Update the agent on this machine to manage Claude profiles.', claude_profiles_error: null },
+    ], accounts: { claude: [], codex: [] }, mismatch: { claude: false, codex: false } };
+    assert.strictEqual(vm.runInContext('uaApply', ctx)(vm.runInContext('++uaState.seq', ctx), data), true);
+    vm.runInContext('uaRender', ctx)();
+    const card = id => host.byClass('ua-machine').find(c => c.dataset.machineId === id);
+    const usedBy = c => c.byClass('ua-used-by').map(n => n.textContent);
+    assert.deepStrictEqual(usedBy(card('m-a')), ['Used by Ara, Ara/Sofia', `Used by ${evilHost}`, 'Not used by any agent'], 'one line per profile, labels as literal text');
+    assert.deepStrictEqual(usedBy(card('m-b')), ['Not used by any agent']);
+    assert.strictEqual(card('m-a').byClass('ua-profiles-error').length, 0, 'no registry error line when the registry was read');
+
+    const actBtn = (c, label) => c.byClass('ua-act').filter(b => b.textContent.startsWith(label));
+    const a = card('m-a');
+    assert.ok(actBtn(a, 'Remove profile').every(b => !b.disabled), 'can_manage enables remove');
+    assert.strictEqual(actBtn(a, 'Add Claude profile')[0].disabled, false);
+    assert.strictEqual(a.byClass('ua-manage-note').length, 0);
+
+    const b = card('m-b');
+    const reasonB = 'Update the Stoa client on this machine to manage Claude profiles.';
+    const errLine = b.byClass('ua-profiles-error');
+    assert.strictEqual(errLine.length, 1, 'unreadable registry is shown, not swallowed');
+    assert.strictEqual(errLine[0].getAttribute('role'), 'alert');
+    assert.strictEqual(errLine[0].textContent, `Claude profiles on this machine could not be read: ${evilErr}. Only the default profile is shown.`, 'error rendered as literal text');
+    const addB = actBtn(b, 'Add Claude profile')[0];
+    assert.ok(addB.disabled && addB.title === 'Fix the Claude profiles file on this machine before adding a profile.', 'add is blocked while the registry cannot be read, even when the agent could manage');
+    assert.strictEqual(actBtn(b, 'Sign in again')[0].disabled, false, 'default sign-in only needs the machine online');
+
+    const c = card('m-c');
+    const offReason = 'No agent is online on this machine.';
+    assert.ok(actBtn(c, 'Remove profile')[0].disabled && actBtn(c, 'Remove profile')[0].title === offReason, 'offline machine says offline, never "update"');
+    assert.ok(actBtn(c, 'Sign in again').every(x => x.disabled && x.title === offReason));
+    assert.strictEqual(c.byClass('ua-manage-note')[0].textContent, offReason);
+
+    // manage_reason from the server is shown as is when the agent is online but cannot manage.
+    const d2 = JSON.parse(JSON.stringify(data));
+    d2.machines[1].claude_profiles_error = null;
+    d2.machines[1].can_manage = false;
+    d2.machines[1].manage_reason = reasonB;
+    d2.machines[1].claude_profiles = [{ name: 'work', config_dir: '~/.claude-work', status: 'ok', claude: acct('w@x.com') }];
+    d2.machines[1].claude_used_by = { default: [], work: [] };
+    assert.strictEqual(vm.runInContext('uaApply', ctx)(vm.runInContext('++uaState.seq', ctx), d2), true);
+    vm.runInContext('uaRender', ctx)();
+    const b2 = card('m-b');
+    assert.strictEqual(b2.byClass('ua-profiles-error').length, 0, 'error line goes away once the registry reads again');
+    assert.strictEqual(b2.byClass('ua-manage-note')[0].textContent, reasonB);
+    assert.ok(actBtn(b2, 'Remove profile')[0].disabled && actBtn(b2, 'Remove profile')[0].title === reasonB);
+    assert.ok(actBtn(b2, 'Add Claude profile')[0].disabled && actBtn(b2, 'Add Claude profile')[0].title === reasonB);
+    d2.machines[1].manage_reason = null;
+    assert.strictEqual(vm.runInContext('uaApply', ctx)(vm.runInContext('++uaState.seq', ctx), d2), true);
+    vm.runInContext('uaRender', ctx)();
+    assert.strictEqual(card('m-b').byClass('ua-manage-note')[0].textContent, 'Update the agent on this machine to manage Claude profiles.', 'fallback only when the server sends no reason');
+
+    // The /reauth and /logout picker arrives on the room socket (server broadcast(roomId, ...)).
+    const wctx = { console, Map, Set, window: {}, __picks: [], clHandleChoose(m) { wctx.__picks.push(m); } };
+    vm.createContext(wctx);
+    vm.runInContext(fs.readFileSync(path.join(__dirname, 'public/js/websocket.js'), 'utf8'), wctx);
+    const choose = { type: 'claude_login_choose', room_id: 3, action: 'reauth', targets: [{ machine_id: 'm1', hostname: 'h', profile: 'qiscus', labels: ['Ara'] }] };
+    vm.runInContext('handleWsMessage', wctx)(choose, JSON.stringify(choose));
+    assert.strictEqual(wctx.__picks.length, 1, 'room WS hands claude_login_choose to the picker');
+    assert.strictEqual(wctx.__picks[0].targets[0].profile, 'qiscus');
+  });
+
   await test('mcp server card — enable switch ends right when a WS mcp_status redraws the card mid-PATCH, always on chip hides while disabled, a running status fetches the missing tool count once', async () => {
     const vm = require('vm');
     const fs = require('fs');
