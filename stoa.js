@@ -231,7 +231,7 @@ var crypto = require("crypto");
 var path = require("path");
 var os = require("os");
 var { spawnSync } = require("child_process");
-var { ClaudeSession } = require("./claude-session");
+var { ClaudeSession, ENV_UNSET_SUPPORTED: CLAUDE_SESSION_ENV_UNSET } = require("./claude-session");
 var { stripLeadingThinkingMarker, isThinkingSignatureError, matchThinkingBlock, replaceThinkingBlock, THINKING_MARKER_RE } = require_thinking_sanitizer();
 var { findAnomalies, hasAnomalies, fixAnomalies, escalationLevel, formatNotice } = require_transcript_sanitizer();
 var STOA_URL = process.env.STOA_URL || "ws://localhost:3001";
@@ -253,6 +253,8 @@ var { readAvatarFile } = require("./lib/avatar-image");
 var { readKnowledgeFile } = require("./lib/knowledge-file");
 var { extractSendMarkers, failureNotes } = require("./lib/send-markers");
 var { unshippedAgentRequires } = require("./lib/agent-bundle-check");
+var claudeProfiles = require("./lib/claude-profiles");
+var { createClaudeLoginAgent } = require("./lib/claude-login-agent");
 var { probeHarnessAccounts, machineIdentity, sameClaudeAccount, parseClaudeRateLimitEvent, createRateLimitReporter } = require("./lib/harness-probe");
 var { createWorkJournal } = require("./lib/work-journal");
 var { buildErrorDetail } = require("./lib/harness-error");
@@ -305,7 +307,6 @@ var consecutiveFailures = 0;
 var roomSettings = /* @__PURE__ */ new Map();
 var pendingSteerMessages = /* @__PURE__ */ new Map();
 var knownWorkdirs = /* @__PURE__ */ new Set();
-var reauthProc = null;
 var consecutiveTriggerErrors = 0;
 var MAX_TRIGGER_ERRORS = 3;
 var TRIGGER_TIMEOUT = 5 * 6e4;
@@ -629,6 +630,7 @@ function journalSync(sessionKey, { settled = false } = {}) {
       task_id: facts.task_id ?? null,
       resume_session_id: facts.resume_session_id || session?.resumeId || null,
       harness: session?._harness || facts.harness || "claude",
+      claude_profile: facts.claude_profile ?? null,
       state: work.state,
       cause: stretch.cause,
       since: stretch.since
@@ -721,13 +723,13 @@ var compactGuard = createCompactGuard({ cooldownMs: COMPACT_INEFFECTIVE_COOLDOWN
 // After a compact: drop pre-boundary entries, then measure what the next run will resume. A session
 // still over the threshold would be auto-compacted again after every run (compact loop), so the
 // key is paused and the server gets one compact_ineffective report for the pause window.
-function finishCompact({ sessionKey, workdir, origSessionId, newSessionId, report, delayMs = 3e3 }) {
+function finishCompact({ sessionKey, workdir, origSessionId, newSessionId, report, delayMs = 3e3, configDir = null }) {
   return new Promise((resolve) => setTimeout(async () => {
-    truncateSessionFile(workdir, origSessionId);
+    truncateSessionFile(workdir, origSessionId, configDir);
     const finalId = newSessionId || origSessionId;
-    if (finalId && finalId !== origSessionId) truncateSessionFile(workdir, finalId);
+    if (finalId && finalId !== origSessionId) truncateSessionFile(workdir, finalId, configDir);
     if (!finalId) return resolve(null);
-    const size = await getSessionFileSize(workdir, finalId);
+    const size = await getSessionFileSize(workdir, finalId, configDir);
     const pause = compactGuard.recordResult(sessionKey, size, AUTO_COMPACT_THRESHOLD);
     if (!pause) return resolve(null);
     console.warn(`[stoa] compact left ${finalId.slice(0, 8)}... at ${(size / 1024).toFixed(0)}KB > ${AUTO_COMPACT_THRESHOLD / 1024}KB threshold; auto-compact paused until ${new Date(pause.until).toISOString()}`);
@@ -778,13 +780,15 @@ function compactWithTimeout(session) {
     });
   });
 }
-function sessionFilePath(workdir, sessionId) {
-  if (!workdir || !sessionId) return null;
-  const encoded = workdir.replace(/\//g, "-").replace(/\\/g, "-").replace(/:/g, "");
-  return path.join(os.homedir(), ".claude", "projects", encoded, `${sessionId}.jsonl`);
+// configDir: the session's Claude profile folder (lib/claude-profiles.js), null = the agent's own.
+function sessionFilePath(workdir, sessionId, configDir = null) {
+  return claudeProfiles.sessionFilePath(workdir, sessionId, configDir);
 }
-async function getSessionFileSize(workdir, sessionId) {
-  const filePath = sessionFilePath(workdir, sessionId);
+function configDirOfEnv(env) {
+  return env && typeof env.CLAUDE_CONFIG_DIR === "string" && env.CLAUDE_CONFIG_DIR ? env.CLAUDE_CONFIG_DIR : null;
+}
+async function getSessionFileSize(workdir, sessionId, configDir = null) {
+  const filePath = sessionFilePath(workdir, sessionId, configDir);
   if (!filePath) return 0;
   try {
     const stat = await fs.promises.stat(filePath);
@@ -793,8 +797,8 @@ async function getSessionFileSize(workdir, sessionId) {
     return 0;
   }
 }
-function deleteSessionFile(workdir, sessionId) {
-  const filePath = sessionFilePath(workdir, sessionId);
+function deleteSessionFile(workdir, sessionId, configDir = null) {
+  const filePath = sessionFilePath(workdir, sessionId, configDir);
   if (!filePath) return;
   try {
     if (!fs.existsSync(filePath)) return;
@@ -804,8 +808,8 @@ function deleteSessionFile(workdir, sessionId) {
     console.error(`[stoa] cleanup: delete error: ${err.message}`);
   }
 }
-function truncateSessionFile(workdir, sessionId) {
-  const filePath = sessionFilePath(workdir, sessionId);
+function truncateSessionFile(workdir, sessionId, configDir = null) {
+  const filePath = sessionFilePath(workdir, sessionId, configDir);
   if (!filePath) return;
   try {
     if (!fs.existsSync(filePath)) return;
@@ -851,8 +855,8 @@ function stripBlocksFromEntry(obj, matchFn, makeReplacement) {
   }
   return stripped;
 }
-async function sanitizeSession(workdir, sessionId, needles, matchFn, makeReplacement, label) {
-  const filePath = sessionFilePath(workdir, sessionId);
+async function sanitizeSession(workdir, sessionId, needles, matchFn, makeReplacement, label, configDir = null) {
+  const filePath = sessionFilePath(workdir, sessionId, configDir);
   if (!filePath) return;
   try {
     let raw;
@@ -884,18 +888,19 @@ async function sanitizeSession(workdir, sessionId, needles, matchFn, makeReplace
     console.error(`[stoa] sanitize (${label}) error: ${err.message}`);
   }
 }
-function stripSessionImages(workdir, sessionId) {
+function stripSessionImages(workdir, sessionId, configDir = null) {
   return sanitizeSession(
     workdir,
     sessionId,
     ['"type":"image"', '"type": "image"'],
     (b) => b.type === "image" && b.source,
     () => ({ type: "text", text: "[image]" }),
-    "stripped image data"
+    "stripped image data",
+    configDir
   );
 }
 function sanitizeThinking(workdir, sessionId, opts = {}) {
-  const { thirdParty = false, aggressive = false } = opts;
+  const { thirdParty = false, aggressive = false, configDir = null } = opts;
   const stripAll = thirdParty || aggressive;
   const blockOpts = { stripAll };
   return sanitizeSession(
@@ -904,12 +909,13 @@ function sanitizeThinking(workdir, sessionId, opts = {}) {
     ['"type":"thinking"', '"type": "thinking"', '"type":"redacted_thinking"', '"type": "redacted_thinking"', "[thinking]"],
     (b) => matchThinkingBlock(b, blockOpts),
     (b) => replaceThinkingBlock(b, blockOpts),
-    stripAll ? "stripped all thinking (third-party/recovery)" : "sanitized thinking residue"
+    stripAll ? "stripped all thinking (third-party/recovery)" : "sanitized thinking residue",
+    configDir
   );
 }
 var transcriptNoticeEmitted = /* @__PURE__ */ new Set();
-async function sanitizeTranscript(workdir, sessionId) {
-  const filePath = sessionFilePath(workdir, sessionId);
+async function sanitizeTranscript(workdir, sessionId, configDir = null) {
+  const filePath = sessionFilePath(workdir, sessionId, configDir);
   if (!filePath) return null;
   try {
     let raw;
@@ -956,8 +962,8 @@ async function sanitizeTranscript(workdir, sessionId) {
     return null;
   }
 }
-async function backupSessionFile(workdir, sessionId) {
-  const filePath = sessionFilePath(workdir, sessionId);
+async function backupSessionFile(workdir, sessionId, configDir = null) {
+  const filePath = sessionFilePath(workdir, sessionId, configDir);
   if (!filePath) return null;
   const backupPath = filePath + ".sig-bak";
   try {
@@ -972,21 +978,42 @@ async function backupSessionFile(workdir, sessionId) {
 const { createHarnessSession: _createHS, supportsCompact, buildResumeArgs, parseClaudeAuthStatus, parseCodexLoginStatus, parseCodexModels, filesToUpdate, detectClaudeModelCandidates, resetClaudeScanCache, isModelUnavailableError, KNOWN_HARNESSES, HARNESS_UPDATE_ARGS, sanitizeUpdateError } = require("./harness-session");
 function createHarnessSession(harness, opts) {
   const session = _createHS(harness, opts, { ClaudeSession });
-  if (harness !== "codex") watchClaudeRateLimits(session, opts.env);
+  if (harness !== "codex") watchClaudeRateLimits(session, opts.env, opts.env?.CLAUDE_CONFIG_DIR ? profileOfDir(opts.env.CLAUDE_CONFIG_DIR) : claudeProfiles.DEFAULT_PROFILE);
   return session;
+}
+// Registry name of a profile folder (sessions carry the folder in their env, not the name).
+function profileOfDir(dir) {
+  const reg = claudeProfiles.readRegistry(os.homedir());
+  return reg.profiles?.find((p) => p.config_dir === dir)?.name || null;
 }
 // Every Claude turn carries a rate_limit_event: the plan limits of this machine's card come from it
 // (lib/harness-accounts.js), throttled. A session on another login or provider (own CLAUDE_CONFIG_DIR,
 // API key, third-party base URL) describes another account and is not reported.
-var reportClaudeRateLimits = createRateLimitReporter({
-  emit: (rateLimits) => {
-    const machine = safeMachineIdentity();
-    if (machine) send({ type: "harness_rate_limits", machine_id: machine.id, harness: "claude", rate_limits: rateLimits });
+// One throttled reporter per profile: a busy profile must not starve another one's card.
+var rateLimitReporters = /* @__PURE__ */ new Map();
+function reportClaudeRateLimits(profile, rateLimits) {
+  let reporter = rateLimitReporters.get(profile);
+  if (!reporter) {
+    reporter = createRateLimitReporter({
+      emit: (r) => {
+        const machine = safeMachineIdentity();
+        if (machine) send({ type: "harness_rate_limits", machine_id: machine.id, harness: "claude", ...(profile === claudeProfiles.DEFAULT_PROFILE ? {} : { profile }), rate_limits: r });
+      }
+    });
+    rateLimitReporters.set(profile, reporter);
   }
-});
-function watchClaudeRateLimits(session, sessionEnv) {
-  if (!sameClaudeAccount({ ...process.env, ...sessionEnv || {} })) return;
-  session.on("rate_limit_event", (info) => reportClaudeRateLimits(parseClaudeRateLimitEvent(info)));
+  reporter(rateLimits);
+}
+// A named profile's session reports to that profile's card only when nothing but the profile decides
+// its login (no API key / token / base URL of an AI platform); the default one as before (sameClaudeAccount).
+function watchClaudeRateLimits(session, sessionEnv, profile = claudeProfiles.DEFAULT_PROFILE) {
+  if (!profile) return;
+  if (profile === claudeProfiles.DEFAULT_PROFILE) {
+    if (!sameClaudeAccount({ ...process.env, ...sessionEnv || {} })) return;
+  } else if (claudeProfiles.CLAUDE_ACCOUNT_ENV.some((k) => typeof sessionEnv?.[k] === "string" && sessionEnv[k])) {
+    return;
+  }
+  session.on("rate_limit_event", (info) => reportClaudeRateLimits(profile, parseClaudeRateLimitEvent(info)));
 }
 // Claude Code records the system prompt once per conversation and reuses that record on every resume, even when
 // a later launch passes different text (--system-prompt-snapshot, default on). Stoa restarts a session with
@@ -1011,8 +1038,8 @@ function systemPromptFlags(systemPrompt) {
 }
 async function prepareResume({ targetDir, rid, targetModel, toolsSupported, env, sessionKey, thirdParty = false, aggressive = false, systemPrompt = null, systemPromptHash = null, harness = "claude" }) {
   if (harness === "claude" && rid && !compactsInFlight.has(sessionKey)) {
-    await sanitizeThinking(targetDir, rid, { thirdParty, aggressive });
-    const tsResult = await sanitizeTranscript(targetDir, rid);
+    await sanitizeThinking(targetDir, rid, { thirdParty, aggressive, configDir: configDirOfEnv(env) });
+    const tsResult = await sanitizeTranscript(targetDir, rid, configDirOfEnv(env));
     if (tsResult && (tsResult.level === "warning" || tsResult.level === "error") && !transcriptNoticeEmitted.has(sessionKey)) {
       transcriptNoticeEmitted.add(sessionKey);
       try {
@@ -1126,7 +1153,8 @@ setInterval(async () => {
     const workdir = sessionKey.split("::")[0];
     const sessionId = session.resumeId;
     if (!sessionId) continue;
-    const fileSize = await getSessionFileSize(workdir, sessionId);
+    const sweepConfigDir = configDirOfEnv(session.env);
+    const fileSize = await getSessionFileSize(workdir, sessionId, sweepConfigDir);
     if (!shouldAutoCompact(sessionKey, fileSize)) continue;
     compactsInFlight.add(sessionKey);
     const skMeta = parseSessionKey(sessionKey);
@@ -1136,7 +1164,7 @@ setInterval(async () => {
       compactsInFlight.delete(sessionKey);
       if (result?.sessionId) session.resumeId = result.sessionId;
       send({ type: "compact_complete", claude_session_id: result?.sessionId || sessionId, orig_session_id: sessionId, thread_id: skMeta.threadId, sub_agent_id: skMeta.subAgentId, result: result?.content || "" });
-      finishCompact({ sessionKey, workdir, origSessionId: sessionId, newSessionId: result?.sessionId, report: { thread_id: skMeta.threadId, sub_agent_id: skMeta.subAgentId } });
+      finishCompact({ sessionKey, workdir, origSessionId: sessionId, newSessionId: result?.sessionId, report: { thread_id: skMeta.threadId, sub_agent_id: skMeta.subAgentId }, configDir: sweepConfigDir });
     }).catch((err) => {
       compactsInFlight.delete(sessionKey);
       console.error(`[stoa] worker auto-compact error: ${err.message}`);
@@ -1337,7 +1365,7 @@ function connect() {
     if (ACTOR_TYPE === "ai") {
       getSession(process.env.STOA_WORK_DIR || os.homedir(), "default");
       // active_message_ids: runs survive a reconnect, so the server must not orphan them.
-      ws.send(JSON.stringify({ type: "agent_connect", actor_id: ACTOR_ID, secret: STOA_SECRET, client_version: CLIENT_VERSION, features: ["skills", "skill_sync", "harness_accounts", "send_files", "harness_update", "knowledge_extract", "knowledge_add", "system_prompt_fresh", "env_health"], machine: safeMachineIdentity(), harnesses_available: [], supervisor: SUPERVISOR, boot_id: BOOT_ID, active_message_ids: activeMessageIds() }));
+      ws.send(JSON.stringify({ type: "agent_connect", actor_id: ACTOR_ID, secret: STOA_SECRET, client_version: CLIENT_VERSION, features: ["skills", "skill_sync", "harness_accounts", "send_files", "harness_update", "knowledge_extract", "knowledge_add", "system_prompt_fresh", "env_health", "claude_profiles"], machine: safeMachineIdentity(), harnesses_available: [], supervisor: SUPERVISOR, boot_id: BOOT_ID, active_message_ids: activeMessageIds() }));
       sendQueueStatus();
       console.log(`[stoa] Agent #${ACTOR_ID} v${CLIENT_VERSION} connected to ${STOA_URL} (max_concurrent=${MAX_CONCURRENT})`);
       detectHarnessesAsync().then((result) => {
@@ -1365,6 +1393,7 @@ function connect() {
   });
   ws.on("close", () => {
     setOutboxReady(false);
+    claudeLoginAgent.killAll();
     if (ACTOR_TYPE === "ai") {
       consecutiveFailures++;
       const delay = Math.min(5e3 * Math.pow(2, consecutiveFailures - 1), 6e4);
@@ -1396,9 +1425,10 @@ function runHarnessAccountsProbe(msg) {
   const skipLimits = {};
   const v = msg.skip_limits?.codex;
   if (typeof v === "string" && v.length <= 40 && Number.isFinite(Date.parse(v))) skipLimits.codex = v;
-  const kind = msg.ping_limits === true ? "ping" : "plain";
+  const pingProfiles = Array.isArray(msg.ping_profiles) ? msg.ping_profiles.filter(claudeProfiles.isProfileName).slice(0, claudeProfiles.MAX_PROFILES) : [];
+  const kind = msg.ping_limits === true || pingProfiles.length ? "ping" : "plain";
   if (!harnessProbeInFlight[kind]) {
-    harnessProbeInFlight[kind] = probeHarnessAccounts({ skipLimits, pingLimits: kind === "ping" }).finally(() => {
+    harnessProbeInFlight[kind] = probeHarnessAccounts({ skipLimits, pingLimits: msg.ping_limits === true, pingProfiles }).finally(() => {
       harnessProbeInFlight[kind] = null;
     });
   }
@@ -1406,6 +1436,23 @@ function runHarnessAccountsProbe(msg) {
     send({ type: "harness_accounts", request_id: requestId, ...result });
   }).catch((err) => console.error(`[stoa] harness accounts probe failed: ${err.message}`));
 }
+// Sessions of a profile that just signed in still hold the old login: idle ones close now, busy ones
+// after their turn (processTrigger). Their ai_sessions rows stay, so the next message resumes them.
+function closeSessionsOfProfile(profile, dir) {
+  const busy = new Set([...activeTriggers.values()].map((t) => t.sessionKey));
+  for (const [key, session] of sessionPool) {
+    if ((session._harness || "claude") !== "claude" || configDirOfEnv(session.env) !== (dir || null)) continue;
+    if (busy.has(key) || session.busy) {
+      session._closeAfterTurn = true;
+      continue;
+    }
+    console.log(`[stoa] closing idle session after sign-in of Claude profile "${profile}": ${key}`);
+    session.shutdown();
+    sessionPool.delete(key);
+    clearSessionIdleTimer(key);
+  }
+}
+var claudeLoginAgent = createClaudeLoginAgent({ send: (m) => send(m), onLoginSuccess: closeSessionsOfProfile });
 function expandHome(p) {
   if (typeof p !== "string" || !p) return p;
   if (p === "~") return os.homedir();
@@ -1790,40 +1837,31 @@ async function handleAgentMessage(msg) {
       pending.resolve(msg);
     }
   }
-  if (msg.type === "reauth_request") {
-    if (reauthProc) {
-      return;
-    }
-    const { spawn } = require("child_process");
-    const URL_REGEX = /https:\/\/claude\.com\/cai\/oauth\/[^\s]+/;
-    let urlSent = false;
-    reauthProc = spawn("claude", ["auth", "login"], { stdio: ["pipe", "pipe", "pipe"] });
-    const onData = (chunk) => {
-      if (urlSent) return;
-      const match = chunk.toString().match(URL_REGEX);
-      if (match) {
-        urlSent = true;
-        send({ type: "reauth_url", url: match[0] });
+  if (claudeLoginAgent.handle(msg)) return;
+  if (msg.type === "claude_profile_add" || msg.type === "claude_profile_remove") {
+    const requestId = typeof msg.request_id === "string" ? msg.request_id.slice(0, 64) : undefined;
+    try {
+      if (msg.type === "claude_profile_add") {
+        const profile = claudeProfiles.addProfile({ name: msg.name, config_dir: typeof msg.config_dir === "string" && msg.config_dir ? msg.config_dir : undefined });
+        send({ type: "claude_profile_result", request_id: requestId, ok: true, profile: { name: profile.name, config_dir: claudeProfiles.tildify(profile.config_dir, os.homedir()) } });
+      } else {
+        claudeProfiles.removeProfile({ name: msg.name });
+        send({ type: "claude_profile_result", request_id: requestId, ok: true });
       }
-    };
-    reauthProc.stdout.on("data", onData);
-    reauthProc.stderr.on("data", onData);
-    reauthProc.on("close", (code) => {
-      reauthProc = null;
-      send({ type: "reauth_complete", success: code === 0, code });
-    });
-    reauthProc.on("error", (err) => {
-      reauthProc = null;
-      send({ type: "reauth_complete", success: false, code: -1, error: err.message });
-    });
-    return;
-  }
-  if (msg.type === "reauth_code") {
-    if (reauthProc?.stdin?.writable) reauthProc.stdin.write((msg.code || "") + "\n");
+    } catch (err) {
+      send({ type: "claude_profile_result", request_id: requestId, ok: false, status: err.status || 500, error: err.message });
+    }
     return;
   }
   if (msg.type === "cleanup_session") {
-    deleteSessionFile(msg.workdir, msg.claude_session_id);
+    let dir = null;
+    try {
+      dir = claudeProfiles.resolveProfileDir(claudeProfileOf(msg));
+    } catch (err) {
+      console.error(`[stoa] cleanup: Claude profile "${claudeProfileOf(msg)}" unusable, session file kept: ${err.message}`);
+      return;
+    }
+    deleteSessionFile(msg.workdir, msg.claude_session_id, dir);
     return;
   }
   if (msg.type === "claude_md_import") {
@@ -1885,10 +1923,20 @@ async function handleAgentMessage(msg) {
     const workdirResolved = path.resolve(workdir);
     const key = buildSessionKey(workdirResolved, msg.room_id || "default", msg.thread_id, msg.sub_agent_id);
     let session = sessionPool.get(key);
+    let compactDir = configDirOfEnv(session?.env);
     if (!session) {
       if (msg.claude_session_id) {
-        session = new ClaudeSession({ workDir: workdirResolved, flags: ["--resume", msg.claude_session_id], resumeId: msg.claude_session_id });
-        watchClaudeRateLimits(session, null);
+        let compactEnv = null;
+        try {
+          compactDir = claudeProfiles.resolveProfileDir(claudeProfileOf(msg));
+          if (compactDir && !CLAUDE_SESSION_ENV_UNSET) throw new Error("claude-session.js is too old for Claude profiles");
+          if (compactDir) compactEnv = claudeProfiles.profileEnv(compactDir);
+        } catch (err) {
+          send({ type: "compact_error", room_id: msg.room_id, thread_id: msg.thread_id || null, sub_agent_id: msg.sub_agent_id || null, error: `Claude profile "${claudeProfileOf(msg)}": ${err.message}` });
+          return;
+        }
+        session = new ClaudeSession({ workDir: workdirResolved, flags: ["--resume", msg.claude_session_id], resumeId: msg.claude_session_id, env: compactEnv });
+        watchClaudeRateLimits(session, compactEnv, claudeProfileOf(msg));
         attachUnsolicitedHandler(session, key);
         watchSessionActivity(session, key);
         sessionPool.set(key, session);
@@ -1909,7 +1957,7 @@ async function handleAgentMessage(msg) {
     compactWithTimeout(session).then((result) => {
       console.log(`[stoa] compact: done for ${key}`);
       send({ type: "compact_complete", room_id: msg.room_id, thread_id: msg.thread_id || null, sub_agent_id: msg.sub_agent_id || null, result: result?.content || "", claude_session_id: result?.sessionId || null });
-      finishCompact({ sessionKey: key, workdir: workdirResolved, origSessionId: msg.claude_session_id || session.resumeId || null, newSessionId: result?.sessionId, report: { room_id: msg.room_id, thread_id: msg.thread_id || null, sub_agent_id: msg.sub_agent_id || null } });
+      finishCompact({ sessionKey: key, workdir: workdirResolved, origSessionId: msg.claude_session_id || session.resumeId || null, newSessionId: result?.sessionId, report: { room_id: msg.room_id, thread_id: msg.thread_id || null, sub_agent_id: msg.sub_agent_id || null }, configDir: compactDir });
     }).catch((err) => {
       console.error(`[stoa] compact error: ${err.message}`);
       send({ type: "compact_error", room_id: msg.room_id, thread_id: msg.thread_id || null, sub_agent_id: msg.sub_agent_id || null, error: err.message });
@@ -1952,6 +2000,14 @@ function classifyModelError(m = "") {
   if (/429|rate[ _-]?limit|overloaded|too many requests|529|503|capacity|timeout|timed out/i.test(m)) return "model";
   return "other";
 }
+// Profile of a claude run; an older server sends none = the machine's default login.
+function claudeProfileOf(msg) {
+  const p = msg.claude_profile;
+  return typeof p === "string" && p ? p : claudeProfiles.DEFAULT_PROFILE;
+}
+function isClaudeAuthExpired(content) {
+  return /not logged in|please run \/(reauth|login)/i.test(content || "") && String(content).length < 200;
+}
 function triggerWorkdir(msg) {
   return msg.workdir || (msg.sub_agent ? path.join(os.homedir(), "stoa-agent") : null) || process.env.STOA_WORK_DIR || os.homedir();
 }
@@ -1991,7 +2047,9 @@ async function processTrigger(msg) {
   const entry = { workdir, session: null, sessionKey, room_id, harness: msg.harness || "claude", model: null, thirdParty: !!msg.base_url, startedAt: Date.now(), lastActivity: Date.now() };
   activeTriggers.set(message_id, entry);
   const recovery = journalRecoveryOf(msg);
-  journalNote(sessionKey, { room_id, thread_id: threadId || null, sub_agent_id: subAgent?.id ?? null, message_id, task_id: msg.task_id ?? null, harness: entry.harness, resume_session_id: msg.claude_session_id || null, recovery_count: recovery?.recovery_count ?? 0 });
+  // Read before this run's first journal write replaces it: the profile the recovered session ran under.
+  const recoveredEntry = recovery ? workJournal?.get(recovery.session_key) || null : null;
+  journalNote(sessionKey, { room_id, thread_id: threadId || null, sub_agent_id: subAgent?.id ?? null, message_id, task_id: msg.task_id ?? null, harness: entry.harness, claude_profile: entry.harness === "claude" ? claudeProfileOf(msg) : null, resume_session_id: msg.claude_session_id || null, recovery_count: recovery?.recovery_count ?? 0 });
   journalSync(sessionKey);
   // The recovered entry was written under another key (the workdir changed since): its count now
   // lives in this session's entry, so the old one would only be reported again.
@@ -2163,7 +2221,7 @@ ${allNotes}`;
       return (verbMap[toolName] || (() => `menggunakan ${toolName}\u2026`))();
     };
     var _stopToolTimer = _stopToolTimer2, _clearToolStatus = _clearToolStatus2, _startToolStatus = _startToolStatus2, _toolVerb_for = _toolVerb_for2;
-    const rid = msg.claude_session_id || null;
+    let rid = msg.claude_session_id || null;
     if (msg.workdir) {
       try {
         fs.mkdirSync(msg.workdir, { recursive: true });
@@ -2177,7 +2235,32 @@ ${allNotes}`;
     if (entry.swept) throw new Error('trigger swept by stale cleanup');
     const triggerHarness = msg.harness || "claude";
     const apiKeys = msg.api_keys || (msg.api_key ? [msg.api_key] : []);
-    const platformEnv = { STOA_ROOM_ID: String(room_id), STOA_THREAD_ID: threadId ? String(threadId) : "" };
+    // Claude profile (lib/claude-profiles.js): resolved and re-validated BEFORE anything spawns. A named
+    // profile that is unknown or whose folder is missing/invalid fails the run; it never falls back to the
+    // default login, and its folder is never created here (the CLI would start an empty, logged-out one).
+    const claudeProfile = triggerHarness === "claude" ? claudeProfileOf(msg) : null;
+    let profileDir = null;
+    if (claudeProfile && claudeProfile !== claudeProfiles.DEFAULT_PROFILE) {
+      try {
+        if (!CLAUDE_SESSION_ENV_UNSET) throw new Error("claude-session.js is too old for Claude profiles; let the agent update first");
+        profileDir = claudeProfiles.resolveProfileDir(claudeProfile);
+      } catch (err) {
+        console.error(`[trigger] Claude profile "${claudeProfile}" unusable: ${err.message}`);
+        send({ type: "agent_complete", room_id, message_id, content: `Claude profile "${claudeProfile}" cannot be used on ${os.hostname()}: ${err.message}`, claude_profile: claudeProfile, result_meta: { exit_reason: "error" } });
+        return;
+      }
+    }
+    entry.claudeProfile = claudeProfile;
+    // A recovery resumes the journal's id only under the profile that created it (entries from before
+    // profiles ran on the default login).
+    if (rid && recoveredEntry?.resume_session_id === rid && (recoveredEntry.claude_profile || claudeProfiles.DEFAULT_PROFILE) !== (claudeProfile || claudeProfiles.DEFAULT_PROFILE)) {
+      console.log(`[trigger] journal session ${rid.slice(0, 8)}... belongs to Claude profile "${recoveredEntry.claude_profile || "default"}", starting fresh under "${claudeProfile}"`);
+      rid = null;
+    }
+    journalNote(sessionKey, { claude_profile: claudeProfile, resume_session_id: rid });
+    // Named profile: its CLAUDE_CONFIG_DIR, and the agent's inherited account variables removed (null)
+    // before the platform values below are applied. Default profile: nothing added (env as before).
+    const platformEnv = { ...claudeProfiles.profileEnv(profileDir), STOA_ROOM_ID: String(room_id), STOA_THREAD_ID: threadId ? String(threadId) : "" };
     // A sub-agent never inherits this agent's STOA_SECRET: it gets its own credential, scoped by the
     // server to the rooms it is linked to (lib/sub-agent-credential.js). Same variable name, so the
     // curl patterns in its prompt keep working; empty when the server sent none.
@@ -2348,14 +2431,16 @@ ${allNotes}`;
         }
         if (!rotated) throw retryErr;
       } else if (isAuthOrQuota && !fullContent) {
-        console.log(`[stoa] OAuth/auth error (${retryErr.message}), killing session and retrying fresh...`);
-        send({ type: "agent_stream_reset", room_id, message_id });
+        // The login may have been renewed meanwhile: a new process reads it. The session (and its server
+        // row, keep_session) stays: an expired login must not wipe this or any other conversation.
+        console.log(`[stoa] OAuth/auth error (${retryErr.message}), restarting the process and resuming...`);
+        send({ type: "agent_stream_reset", room_id, message_id, keep_session: true });
         warnBackgroundKill(session, `error-recovery restart msg=${message_id}`, sessionKey);
         session.shutdown();
         sessionPool.delete(sessionKey);
         await new Promise((r) => setTimeout(r, 2e3));
         fullContent = "";
-        session = (_getSessionOverride || getSession)(targetDir, room_id, envToUse, subAgent?.id, threadId, msg.system_prompt, systemPromptHash, triggerHarness);
+        session = await (_prepareResumeOverride || prepareResume)({ ...resumeBase, rid, targetModel, env: envToUse });
         _updateEntry({ session, lastActivity: Date.now() });
         if (statusHandler) session.on("status", statusHandler);
         sessionRef = session;
@@ -2377,7 +2462,7 @@ ${allNotes}`;
         fullContent = "";
         warnBackgroundKill(session, `error-recovery restart msg=${message_id}`, sessionKey);
         session.shutdown();
-        await backupSessionFile(targetDir, rid);
+        await backupSessionFile(targetDir, rid, configDirOfEnv(envToUse));
         session = await (_prepareResumeOverride || prepareResume)({ ...resumeBase, rid, targetModel, env: envToUse, aggressive: true });
         _updateEntry({ session, lastActivity: Date.now() });
         sessionRef = session;
@@ -2392,17 +2477,17 @@ ${allNotes}`;
     let { content, sessionId, aborted, usage, modelUsage, totalCostUsd, durationMs, subtype, isError } = result;
     if (typeof sessionId === "string" && sessionId) journalNote(sessionKey, { resume_session_id: sessionId });
     content = stripLeadingThinkingMarker(content);
-    const AUTH_EXPIRED_RE = /not logged in|please run \/(reauth|login)/i;
-    if (triggerHarness === "claude" && !aborted && AUTH_EXPIRED_RE.test(content) && content.length < 200) {
-      console.log(`[stoa] OAuth expired detected in room=${room_id} msg=${message_id}, content="${content.slice(0, 100)}"`);
-      console.log(`[stoa] Killing session and retrying...`);
-      send({ type: "agent_stream_reset", room_id, message_id });
+    let claudeAuthFailed = false;
+    if (triggerHarness === "claude" && !aborted && isClaudeAuthExpired(content)) {
+      console.log(`[stoa] OAuth expired detected in room=${room_id} msg=${message_id} profile=${claudeProfile}, content="${content.slice(0, 100)}"`);
+      console.log(`[stoa] Restarting the process and resuming the same session...`);
+      send({ type: "agent_stream_reset", room_id, message_id, keep_session: true });
       warnBackgroundKill(session, `error-recovery restart msg=${message_id}`, sessionKey);
       session.shutdown();
       sessionPool.delete(sessionKey);
       await new Promise((r) => setTimeout(r, 2e3));
       fullContent = "";
-      session = (_getSessionOverride || getSession)(targetDir, room_id, envToUse, subAgent?.id, threadId, msg.system_prompt, systemPromptHash, triggerHarness);
+      session = await (_prepareResumeOverride || prepareResume)({ ...resumeBase, rid: sessionId || rid, targetModel, env: envToUse });
       _updateEntry({ session, lastActivity: Date.now() });
       if (statusHandler) session.on("status", statusHandler);
       sessionRef = session;
@@ -2411,7 +2496,8 @@ ${allNotes}`;
       result = await session.send(sendOpts);
       ({ content, sessionId, aborted, usage, modelUsage, totalCostUsd, durationMs, subtype, isError } = result);
       content = stripLeadingThinkingMarker(content);
-      console.log(`[stoa] OAuth retry completed for room=${room_id} msg=${message_id}, content=${content.length} chars`);
+      claudeAuthFailed = isClaudeAuthExpired(content);
+      console.log(`[stoa] OAuth retry ${claudeAuthFailed ? "still not logged in" : "completed"} for room=${room_id} msg=${message_id}, content=${content.length} chars`);
     }
     if (triggerHarness === "claude" && !aborted && !thinkingSigRetried && isThinkingSignatureError(content)) {
       thinkingSigRetried = true;
@@ -2420,7 +2506,7 @@ ${allNotes}`;
       fullContent = "";
       warnBackgroundKill(session, `error-recovery restart msg=${message_id}`, sessionKey);
       session.shutdown();
-      await backupSessionFile(targetDir, rid);
+      await backupSessionFile(targetDir, rid, configDirOfEnv(envToUse));
       session = await (_prepareResumeOverride || prepareResume)({ ...resumeBase, rid, targetModel, env: envToUse, aggressive: true });
       _updateEntry({ session, lastActivity: Date.now() });
       if (statusHandler) session.on("status", statusHandler);
@@ -2462,7 +2548,14 @@ ${allNotes}`;
         duration_ms: durationMs || null
       };
       if (errorDetail) result_meta.error_detail = errorDetail;
+      // Still not logged in after the retry: the server turns this into the sign-in-again error bubble.
+      if (claudeAuthFailed) {
+        result_meta.exit_reason = "error";
+        result_meta.claude_auth = { profile: claudeProfile };
+      }
       const completeMsg = { type: "agent_complete", room_id, message_id, content: cleanContent || (attachments.length ? "\u{1F4CE}" : cleanContent), claude_session_id: sessionId, ai_model: actualModel, result_meta };
+      // The profile this run really used, so the server labels the stored session id with it.
+      if (claudeProfile) completeMsg.claude_profile = claudeProfile;
       if (attachments.length === 1) {
         completeMsg.file_url = attachments[0].url;
         completeMsg.file_name = attachments[0].name;
@@ -2473,7 +2566,11 @@ ${allNotes}`;
       // The process keeps the account it started with, so after a new login it would go on answering
       // with the old limit. Drop it: the next message starts a process that reads the current login and
       // resumes this session. No retry here, the account really is out of quota on the first stop.
-      if (triggerHarness === "claude" && isClaudeLimitStop(result)) {
+      if (triggerHarness === "claude" && session._closeAfterTurn) {
+        console.log(`[stoa] closing session after its turn (its Claude profile signed in again): ${sessionKey}`);
+        session.shutdown();
+        sessionPool.delete(sessionKey);
+      } else if (triggerHarness === "claude" && isClaudeLimitStop(result)) {
         console.log(`[stoa] Claude limit stop, closing session so the next message reads the current login: msg=${message_id} ${sessionKey}`);
         warnBackgroundKill(session, `limit stop msg=${message_id}`, sessionKey);
         session.shutdown();
@@ -2483,12 +2580,12 @@ ${allNotes}`;
         send({ type: "usage_report", room_id, message_id, actor_id: ACTOR_ID, model: targetModel || "unknown", usage: usage || {}, modelUsage: modelUsage || {}, totalCostUsd: totalCostUsd || 0 });
       }
       if (triggerHarness === "claude" && sessionId && targetDir && !compactsInFlight.has(sessionKey)) {
-        await stripSessionImages(targetDir, sessionId);
+        await stripSessionImages(targetDir, sessionId, configDirOfEnv(envToUse));
       }
       const sessionIdForCompact = sessionId;
       if (triggerHarness === "claude" && sessionIdForCompact && targetDir) {
         setImmediate(async () => {
-          const fileSize = await getSessionFileSize(targetDir, sessionIdForCompact);
+          const fileSize = await getSessionFileSize(targetDir, sessionIdForCompact, configDirOfEnv(envToUse));
           if (!shouldAutoCompact(sessionKey, fileSize)) return;
           const sess = sessionPool.get(sessionKey);
           if (!sess) return;
@@ -2500,7 +2597,7 @@ ${allNotes}`;
             compactsInFlight.delete(sessionKey);
             if (result2?.sessionId) sess.resumeId = result2.sessionId;
             send({ type: "compact_complete", room_id, result: result2?.content || "", claude_session_id: result2?.sessionId || sessionIdForCompact, orig_session_id: sessionIdForCompact, thread_id: postRunMeta.threadId, sub_agent_id: postRunMeta.subAgentId });
-            finishCompact({ sessionKey, workdir: targetDir, origSessionId: sessionIdForCompact, newSessionId: result2?.sessionId, report: { room_id, thread_id: postRunMeta.threadId, sub_agent_id: postRunMeta.subAgentId } });
+            finishCompact({ sessionKey, workdir: targetDir, origSessionId: sessionIdForCompact, newSessionId: result2?.sessionId, report: { room_id, thread_id: postRunMeta.threadId, sub_agent_id: postRunMeta.subAgentId }, configDir: configDirOfEnv(envToUse) });
           }).catch((err) => {
             compactsInFlight.delete(sessionKey);
             console.error(`[stoa] auto-compact error: ${err.message}`);
