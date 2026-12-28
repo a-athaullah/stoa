@@ -9580,6 +9580,12 @@ async function handleClaudeProfileRoutes(req, res, url) {
     return json(res, { ok: true });
   }
 
+  // room_id of the body: the room that hears the result. → id, null when absent, undefined when invalid.
+  const optionalRoom = (body) => {
+    if (body.room_id === undefined || body.room_id === null) return null;
+    return Number.isInteger(body.room_id) && body.room_id > 0 && db.prepare('SELECT 1 FROM rooms WHERE id=?').get(body.room_id) ? body.room_id : undefined;
+  };
+
   if (url.pathname === '/api/claude-login' && req.method === 'GET') return json(res, { logins: claudeLogins.list() });
 
   if (url.pathname === '/api/claude-login' && req.method === 'POST') {
@@ -9587,11 +9593,8 @@ async function handleClaudeProfileRoutes(req, res, url) {
     if (sent) return;
     const t = target(body, 'profile', { allowDefault: true });
     if (t.sent) return;
-    let roomId = null;
-    if (body.room_id !== undefined && body.room_id !== null) {
-      if (!Number.isInteger(body.room_id) || body.room_id <= 0 || !db.prepare('SELECT 1 FROM rooms WHERE id=?').get(body.room_id)) return json(res, { error: 'room not found' }, 404);
-      roomId = body.room_id;
-    }
+    const roomId = optionalRoom(body);
+    if (roomId === undefined) return json(res, { error: 'room not found' }, 404);
     const r = startClaudeLogin(t.machineId, t.profile, roomId);
     if (r.error) return json(res, { error: r.error }, r.status);
     if (r.status === 201 && roomId) reauthBubble(roomId, claudeLoginStarted(r.login));
@@ -9618,7 +9621,10 @@ async function handleClaudeProfileRoutes(req, res, url) {
     if (sent) return;
     const t = target(body, 'profile', { allowDefault: true });
     if (t.sent) return;
+    const roomId = optionalRoom(body);
+    if (roomId === undefined) return json(res, { error: 'room not found' }, 404);
     const r = await claudeLogout(t.machineId, t.profile);
+    if (roomId) reauthBubble(roomId, claudeLogoutOutcome(t.profile, db.prepare('SELECT hostname FROM harness_account_snapshots WHERE machine_id=?').get(t.machineId)?.hostname, r));
     return r.ok ? json(res, { ok: true }) : json(res, { error: r.error }, r.status);
   }
 
@@ -9716,6 +9722,10 @@ function roomClaudeTargets(roomId, label = null) {
   return [...targets.values()];
 }
 
+function claudeLogoutOutcome(profile, hostname, r) {
+  return `Claude profile "${profile}" on ${hostname || 'the agent machine'}: ${r.ok ? 'signed out' : `sign-out failed (${r.error})`}`;
+}
+
 function claudeLoginStarted(login) {
   return `Claude profile "${login.profile}" on ${login.hostname || 'the agent machine'}: sign-in started`;
 }
@@ -9750,7 +9760,7 @@ async function handleClaudeRoomCommand(roomId, action, label) {
     return;
   }
   const r = await claudeLogout(t.machine_id, t.profile);
-  reauthBubble(roomId, r.ok ? `${where}: signed out` : `${where}: sign-out failed (${r.error})`);
+  reauthBubble(roomId, claudeLogoutOutcome(t.profile, t.hostname, r));
 }
 
 // REAUTH:<code> or REAUTH:<profile>:<code> → the sign-in of this room waiting for a code. The code is

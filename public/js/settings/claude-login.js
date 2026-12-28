@@ -11,6 +11,7 @@ const CL_STATE_TEXT = {
   failed: 'Sign-in failed.',
   cancelled: 'Sign-in cancelled.',
   timeout: 'Sign-in timed out after 5 minutes.',
+  unknown: 'The sign-in ended while Stoa was disconnected. Check the account in Accounts & limits, or try again.',
 };
 const CL_CODE_MAX = 512;
 const CL_NAME_RE = /^[a-z0-9][a-z0-9_-]{0,31}$/;
@@ -316,8 +317,10 @@ async function clCancel() {
 }
 
 // ── Sign out ─────────────────────────────────────────────────────────────────
-async function clLogout(machineId, profile) {
-  const res = await clRequest('POST', '/api/claude-logout', { machine_id: machineId, profile: profile || 'default' });
+async function clLogout(machineId, profile, roomId) {
+  const body = { machine_id: machineId, profile: profile || 'default' };
+  if (roomId) body.room_id = roomId;
+  const res = await clRequest('POST', '/api/claude-logout', body);
   clNotifyAccounts();
   return res;
 }
@@ -380,7 +383,7 @@ function clConfirmLogout(target) {
   const go = clButton('Sign out', 'h-btn-primary cl-danger', async () => {
     go.disabled = true;
     go.textContent = 'Signing out…';
-    const res = await clLogout(target.machine_id, target.profile);
+    const res = await clLogout(target.machine_id, target.profile, target.room_id);
     if (clState.view?.root !== root) return;
     if (res.ok) { clClose(); showToast(`Signed out. ${clTargetText(target)} needs a new sign-in before its agents can run.`); return; }
     go.disabled = false;
@@ -438,8 +441,8 @@ async function clResync() {
   });
   for (const [id, l] of clState.logins) {
     if (seen.has(id) || !before.has(id) || !CL_ACTIVE.has(l.state)) continue;
-    l.state = 'failed';
-    l.error = l.error || 'The sign-in ended while Stoa was disconnected.';
+    // The list also carries recent endings, so a missing one (server restarted, long offline) has no known result.
+    l.state = 'unknown';
     clStore(l);
     if (clState.openId === id && clState.view?.kind === 'login') clSyncLoginView(clState.view, l);
   }

@@ -25161,8 +25161,11 @@ async function run() {
     const resync2 = run('clResync')();
     answerGet({ logins: [loginMsg('url', link).login] });
     await resync2;
-    assert.strictEqual(run("clState.logins.get('late1').state"), 'failed');
-    run('clHandleUpdate')(loginMsg('done'));
+    assert.strictEqual(run("clState.logins.get('late1').state"), 'unknown', 'gone from the list = result unknown, never "failed"');
+    // It ended while this page was disconnected: the list carries the real result.
+    const resync3 = run('clResync')();
+    answerGet({ logins: [loginMsg('done').login] });
+    await resync3;
     assert.strictEqual(view.form.hidden, true);
     assert.ok(view.status.textContent.startsWith('Signed in.'));
 
@@ -40103,6 +40106,8 @@ async function run() {
       logins.agentDisconnected(1);
       assert.deepStrictEqual(finished, [[a.login.id, 'done', 5], [evil.login.id, 'failed', null], [b.login.id, 'timeout', 5],
         [c.login.id, 'cancelled', 6], [d.login.id, 'failed', 6]], 'every ending is reported once, with its room');
+      assert.deepStrictEqual(logins.list().map(l => [l.id, l.state, l.url]), [[a.login.id, 'done', null], [b.login.id, 'timeout', null], [evil.login.id, 'failed', null],
+        [c.login.id, 'cancelled', null], [d.login.id, 'failed', null]], 'recent endings stay readable for a page that was disconnected, without a link');
     });
 
     await test('claude login (server) — older agent: default only, legacy messages without login id; disconnect fails its logins', () => {
@@ -40456,6 +40461,15 @@ async function run() {
       assert.deepStrictEqual(r.body.used_by, [{ actor_id: A.actorId, sub_agent_id: null, label: '__test-cp-agent' }]);
       assert.strictEqual((await req('DELETE', '/api/claude-profiles', { machine_id: MA, name: 'newp' })).status, 200);
       assert.strictEqual((await req('POST', '/api/claude-logout', { machine_id: MA, profile: 'qiscus' })).status, 200);
+      const outLines = () => db.prepare("SELECT content FROM messages WHERE room_id=? AND state='system_event' AND content LIKE '%sign%out%'").all(roomA).map(m => m.content);
+      const outBefore = outLines().length;
+      assert.strictEqual((await req('POST', '/api/claude-logout', { machine_id: MA, profile: 'qiscus', room_id: 99999999 })).status, 404);
+      assert.strictEqual((await req('POST', '/api/claude-logout', { machine_id: MA, profile: 'qiscus', room_id: roomA })).status, 200);
+      assert.strictEqual((await req('POST', '/api/claude-logout', { machine_id: MA, profile: 'gmail', room_id: roomA })).status, 502);
+      const outNew = outLines().slice(outBefore);
+      assert.strictEqual(outNew.length, 2, 'the room of the picker hears each sign-out once');
+      assert.match(outNew[0], /^Claude profile "qiscus" on .*: signed out · reauth$/);
+      assert.match(outNew[1], /^Claude profile "gmail" on .*: sign-out failed \(.*\) · reauth$/);
       r = await req('POST', '/api/claude-logout', { machine_id: MA, profile: 'gmail' });
       assert.strictEqual(r.status, 502);
       assert.match(r.body.error, /exited with code 1/);
