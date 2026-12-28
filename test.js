@@ -39953,8 +39953,18 @@ async function run() {
         assert.strictEqual(m.claude_profiles[0].claude.limits[0].used_pct, 40);
         assert.strictEqual(m.harnesses.claude.limits[0].used_pct, 70);
         assert.ok(!('claude_profiles' in m.harnesses), 'profiles are not a harness');
-        assert.deepStrictEqual(m.claude_profiles[0].used_by, [{ actor_id: 901, sub_agent_id: null, label: 'agent-a' }]);
+        assert.deepStrictEqual(m.claude_used_by[m.claude_profiles[0].name], [{ actor_id: 901, sub_agent_id: null, label: 'agent-a' }]);
+        assert.strictEqual(m.manage_reason, null);
         assert.strictEqual(m.can_manage, true);
+        assert.deepStrictEqual(m.claude_used_by.default, [], 'an unused profile keeps its key');
+        // Why profiles cannot be managed: nobody online vs an online agent without the feature.
+        const view = (online, feature) => ha.createHarnessAccounts({ db: d, broadcastGlobal: () => {}, sendToAgent: () => true,
+          isOnline: () => online, hasFeature: () => feature, now: () => T, usedBy: () => null }).list().machines[0];
+        const off = view(false, true), old = view(true, false);
+        assert.deepStrictEqual([off.can_manage, old.can_manage], [false, false]);
+        assert.match(off.manage_reason, /No agent is online/);
+        assert.match(old.manage_reason, /Update the agent/);
+        assert.deepStrictEqual(off.claude_used_by, { default: [], q: [] });
         // A manual refresh pings only the profile whose limits are stale.
         T += 11 * 60 * 1000;
         inst.acceptRateLimits(901, rl(null, 71));
@@ -40259,12 +40269,12 @@ async function run() {
       } finally { sessionCookie = saved; }
     });
 
-    await test('GET /api/usage/accounts — profile cards with used_by (default too) and can_manage', async () => {
+    await test('GET /api/usage/accounts — claude_used_by per profile (default too) and can_manage', async () => {
       const m = (await req('GET', '/api/usage/accounts')).body.machines.find(x => x.machine_id === MA);
       assert.deepStrictEqual(m.claude_profiles.map(p => p.name), ['qiscus', 'gmail']);
-      assert.deepStrictEqual(m.claude_profiles.find(p => p.name === 'qiscus').used_by.map(u => u.label), ['__test-cp-agent']);
-      assert.deepStrictEqual(m.claude_profiles.find(p => p.name === 'gmail').used_by.map(u => u.label), ['__test-cp-agent/cpsub']);
-      assert.deepStrictEqual(m.default_used_by, []);
+      assert.deepStrictEqual(m.claude_used_by.qiscus.map(u => u.label), ['__test-cp-agent']);
+      assert.deepStrictEqual(m.claude_used_by.gmail.map(u => u.label), ['__test-cp-agent/cpsub']);
+      assert.deepStrictEqual(m.claude_used_by.default, []);
       assert.strictEqual(m.can_manage, true);
       assert.strictEqual((await req('GET', '/api/usage/accounts')).body.machines.find(x => x.machine_id === MB)?.can_manage ?? false, false);
     });
