@@ -368,6 +368,11 @@ function handleWsMessage(msg, raw) {
     return;
   }
 
+  if (msg.type === 'claude_login_choose') {
+    if (typeof clHandleChoose === 'function') clHandleChoose(msg);
+    return;
+  }
+
   if (msg.type === 'invite_suggestion') {
     showInviteCard(msg);
     return;

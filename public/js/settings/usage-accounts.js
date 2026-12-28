@@ -501,6 +501,8 @@ function uaRenderMachine(m) {
   btn.title = m.online ? `Check ${host} now` : 'No agent is online on this machine';
   head.appendChild(btn);
   card.appendChild(head);
+  const profilesError = uaProfilesError(m);
+  if (profilesError) card.appendChild(profilesError);
 
   const grid = uaEl('div', 'ua-harnesses');
   const entries = uaClaudeEntries(m);
@@ -731,6 +733,14 @@ function uaManageReason(m) {
   return (typeof m.manage_reason === 'string' && m.manage_reason) || 'Update the agent on this machine to manage Claude profiles.';
 }
 
+function uaProfilesError(m) {
+  const raw = typeof m.claude_profiles_error === 'string' ? m.claude_profiles_error.trim() : '';
+  if (!raw) return null;
+  const el = uaEl('p', 'ua-profiles-error', `Claude profiles on this machine could not be read: ${raw.slice(0, 200)}. Only the default profile is shown.`);
+  el.setAttribute('role', 'alert');
+  return el;
+}
+
 function uaPanelKey(m, name) { return `${m.machine_id}\u0000${name}`; }
 
 function uaSetPanelMsg(m, name, text) {
@@ -834,14 +844,17 @@ function uaProfileTools(m, entries) {
   const def = entries[0].acc;
   if ((!def || def.installed === false) && entries.length < 2) return null;
   const wrap = uaEl('div', 'ua-profile-tools');
-  const canAdd = m.can_manage === true && m.online && entries.length < 11;
+  const registryBroken = typeof m.claude_profiles_error === 'string' && !!m.claude_profiles_error.trim();
+  const canAdd = m.can_manage === true && m.online && entries.length < 11 && !registryBroken;
   const form = uaState.addForms.get(m.machine_id);
   if (form) {
     wrap.appendChild(form.el);
     form.sync(canAdd);
     return wrap;
   }
-  const reason = entries.length >= 11 ? 'A machine can have up to 10 Claude profiles.' : (canAdd ? '' : uaManageReason(m));
+  const reason = entries.length >= 11 ? 'A machine can have up to 10 Claude profiles.'
+    : registryBroken ? 'Fix the Claude profiles file on this machine before adding a profile.'
+    : (canAdd ? '' : uaManageReason(m));
   const add = uaActButton('Add Claude profile', () => uaOpenAddForm(m), { disabled: !canAdd, reason });
   add.classList.add('ua-act--add');
   wrap.appendChild(add);

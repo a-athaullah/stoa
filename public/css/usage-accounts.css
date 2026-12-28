@@ -151,6 +151,7 @@
 .ua-act--danger.is-armed { color: var(--h-red); border-color: var(--h-red); background: color-mix(in srgb, var(--h-red) 8%, transparent); }
 .ua-profile-tools { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; margin-top: 12px; }
 .ua-manage-note { font-size: 12px; color: var(--h-ink-faint); min-width: 0; overflow-wrap: anywhere; }
+.ua-profiles-error { margin: 0 0 10px; padding: 1px 0 1px 10px; border-left: 2px solid var(--h-red); font-size: 12.5px; line-height: 1.5; color: var(--h-red); overflow-wrap: anywhere; }
 .ua-add {
   flex: 1 1 100%; margin: 0; padding: 14px 16px; border: 1px solid var(--h-hair-soft); border-radius: 10px;
   background: var(--h-surface-hi); display: flex; flex-direction: column; gap: 10px;

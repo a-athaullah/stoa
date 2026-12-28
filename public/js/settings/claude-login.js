@@ -35,7 +35,7 @@ function clSafeUrl(raw) {
   if (typeof raw !== 'string') return null;
   try {
     const u = new URL(raw);
-    if (u.protocol !== 'https:' || u.username || u.password || !CL_URL_HOSTS.has(u.hostname)) return null;
+    if (u.protocol !== 'https:' || u.username || u.password || u.port || !CL_URL_HOSTS.has(u.hostname)) return null;
     return u.href;
   } catch { return null; }
 }
@@ -172,6 +172,9 @@ function clBuildLoginView(target) {
   row.append(input, submit);
   form.append(label, row);
 
+  const roomNote = clEl('p', 'cl-dlg-note', 'The same link is also posted in the room. Paste the code here or in the room, not both.');
+  roomNote.hidden = true;
+
   const actions = clEl('div', 'cl-dlg-actions');
   const cancel = clButton('Cancel sign-in', 'h-btn-secondary', () => clCancel());
   const retry = clButton('Try again', 'h-btn-secondary', () => {
@@ -181,8 +184,8 @@ function clBuildLoginView(target) {
   const close = clButton('Close', 'h-btn-primary', () => clClose());
   actions.append(cancel, retry, close);
 
-  root.append(title, sub, status, link, form, error, actions);
-  const view = { kind: 'login', root, sub, status, error, link, form, input, submit, cancel, retry, close, sending: false, shownUrlFor: null };
+  root.append(title, sub, status, link, form, roomNote, error, actions);
+  const view = { kind: 'login', root, sub, status, error, link, form, input, submit, roomNote, cancel, retry, close, sending: false, shownUrlFor: null };
 
   form.addEventListener('submit', e => {
     e.preventDefault();
@@ -206,6 +209,7 @@ function clSyncLoginView(view, login, localError) {
   else view.link.removeAttribute('href');
   const wasHidden = view.form.hidden;
   view.form.hidden = !(showUrl || state === 'verifying');
+  view.roomNote.hidden = !(showUrl && login.room_id);
   const busy = state === 'verifying' || view.sending;
   view.input.disabled = busy;
   view.submit.disabled = busy;
@@ -438,7 +442,8 @@ function buildClaudeAuthAction(raw, roomId) {
   const a = meta && typeof meta === 'object' ? meta.claude_auth : null;
   if (!a || typeof a !== 'object' || typeof a.machine_id !== 'string' || !a.machine_id) return null;
   const profile = typeof a.profile === 'string' && a.profile ? a.profile : 'default';
-  const hostname = typeof a.hostname === 'string' ? a.hostname : '';
+  if (profile !== 'default' && !CL_NAME_RE.test(profile)) return null;
+  const hostname = typeof a.hostname === 'string' ? a.hostname.slice(0, 200) : '';
   const wrap = clEl('div', 'cl-auth-action');
   wrap.appendChild(clEl('span', 'cl-auth-text', clProfileText(profile, hostname) + ' needs a new sign-in.'));
   const b = clButton('Sign in again', 'cl-auth-btn', () => {
