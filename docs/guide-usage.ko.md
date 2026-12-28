@@ -673,7 +673,7 @@ curl -fsSL "http://YOUR_SERVER:3000/install.cmd?token=<TOKEN>" -o install.cmd &&
 
 ### 에이전트 재인증
 
-Claude 실행이 인증 오류로 종료되면, 오류 버블에 **"Sign in again"** 버튼이 표시됩니다 — 클릭하면 실패한 메시지에서 직접 로그인 다이얼로그를 열 수 있습니다.
+Claude 실행이 인증 오류로 종료되면, 오류 버블에 **Sign in again** 버튼이 표시됩니다 — 클릭하면 실패한 메시지에서 직접 로그인 다이얼로그를 열 수 있습니다.
 
 어느 룸에서든 수동으로 로그인을 트리거할 수도 있습니다:
 

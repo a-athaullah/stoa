@@ -673,7 +673,7 @@ curl -fsSL "http://YOUR_SERVER:3000/install.cmd?token=<TOKEN>" -o install.cmd &&
 
 ### 代理重新认证
 
-如果 Claude 运行因认证错误而结束，错误气泡会显示 **”Sign in again”** 按钮——点击即可从失败的消息直接打开登录对话框。
+如果 Claude 运行因认证错误而结束，错误气泡会显示 **Sign in again** 按钮——点击即可从失败的消息直接打开登录对话框。
 
 您也可以在任何房间手动触发登录：
 

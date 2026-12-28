@@ -676,7 +676,7 @@ Kedua pengaturan ada di halaman **Server**, kartu **configuration**, di bawah **
 
 ### Re-autentikasi Agent
 
-Jika run Claude berakhir dengan error autentikasi, bubble error menampilkan tombol **"Sign in again"** — klik untuk membuka dialog sign-in langsung dari pesan yang gagal.
+Jika run Claude berakhir dengan error autentikasi, bubble error menampilkan tombol **Sign in again** — klik untuk membuka dialog sign-in langsung dari pesan yang gagal.
 
 Kamu juga bisa memicu sign-in secara manual dari room mana saja:
 

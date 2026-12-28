@@ -675,7 +675,7 @@ Both settings are on the **Server** page, **configuration** card, below **concur
 
 ### Agent Re-authentication
 
-If a Claude run ends with an authentication error, the error bubble shows a **"Sign in again"** button — click it to open the sign-in dialog directly from the failed message.
+If a Claude run ends with an authentication error, the error bubble shows a **Sign in again** button — click it to open the sign-in dialog directly from the failed message.
 
 You can also trigger sign-in manually from any room:
 
