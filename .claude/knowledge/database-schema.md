@@ -70,12 +70,15 @@ CREATE TABLE room_participants (
   invited_by INTEGER REFERENCES actors(id),
   notify_on_message INTEGER DEFAULT 1,
   auto_respond INTEGER DEFAULT 0,      -- AI auto-reply
+  workdir_id INTEGER REFERENCES agent_workdirs(id),
+  claude_profile TEXT DEFAULT NULL,    -- task #61: Claude profile of this agent in this room
   UNIQUE (room_id, actor_id)
 );
 ```
 
 **Key points:**
 - `participant.id` is what messages reference (not actor_id directly)
+- `claude_profile` (`20261229-room-claude-profile.sql`): NULL = inherit the agent, `'default'` = force the machine's default login, else a profile name. Effective = sub-agent's explicit value → this value → agent → default (`effectiveProfile(agent, subAgent, room)`); an invalid stored value counts as inherit. Set only via `PATCH /api/rooms/:id/participants/:actorId` (owner session). Changing it needs no session DELETE: the ai_sessions profile check starts a fresh session in that room only.
 - `auto_respond=1` → AI automatically responds to new messages
 - One actor can be in multiple rooms
 
