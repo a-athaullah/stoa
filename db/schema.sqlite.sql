@@ -14,7 +14,9 @@ CREATE TABLE IF NOT EXISTS actors (
   available_models TEXT DEFAULT NULL,
   system_prompt TEXT DEFAULT NULL,
   default_model TEXT DEFAULT NULL,
-  created_at TEXT DEFAULT (datetime('now'))
+  created_at TEXT DEFAULT (datetime('now')),
+  -- migrations/20261228-claude-profiles.sql: Claude profile name, NULL = machine default login.
+  claude_profile TEXT DEFAULT NULL
 );
 
 CREATE TABLE IF NOT EXISTS rooms (
@@ -100,6 +102,8 @@ CREATE TABLE IF NOT EXISTS ai_sessions (
   context_tokens_used INTEGER DEFAULT 0,
   thread_id INTEGER NOT NULL DEFAULT 0,
   harness TEXT NOT NULL DEFAULT 'claude',
+  -- migrations/20261228-claude-profiles.sql: profile the session id was created under.
+  claude_profile TEXT NOT NULL DEFAULT 'default',
   FOREIGN KEY (participant_id) REFERENCES room_participants(id),
   FOREIGN KEY (room_id) REFERENCES rooms(id)
 );
