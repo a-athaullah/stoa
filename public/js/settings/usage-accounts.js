@@ -25,6 +25,8 @@ const uaState = {
   reloadTimer: null,
   pollTimer: null,
   tickTimer: null,
+  addForms: new Map(),
+  panelMsg: new Map(),
 };
 
 function uaEl(tag, cls, text) {
@@ -135,6 +137,10 @@ async function uaRefresh(machineId) {
   if (res.ok) uaApply(++uaState.seq, res.data);
   else if (res.error !== 'unauthorized') showToast(`Couldn’t refresh: ${res.error}`, { error: true });
   if (uaIsVisible()) uaRender();
+}
+
+function uaRenderIfVisible() {
+  if (uaIsVisible() && uaState.data) uaRender();
 }
 
 function uaScheduleReload() {
@@ -264,19 +270,32 @@ function uaHarness(machine, id) {
 // Ranked by the meter's own tone first; a window the limiter rejected outranks every window it still allows, however full.
 function uaTightest(machines) {
   let best = null;
-  machines.forEach(m => UA_HARNESSES.forEach(h => {
-    const acc = uaHarness(m, h.id);
-    if (!acc || acc.limits_status !== 'ok' || !Array.isArray(acc.limits)) return;
-    acc.limits.forEach(l => {
-      const pct = Number(l.used_pct);
-      if (!isFinite(pct)) return;
-      const tone = uaMeterTone(l, pct), rank = UA_TONE_RANK[tone] + (l.status === 'rejected' ? 1 : 0);
-      if (!best || rank > best.rank || (rank === best.rank && pct > best.pct)) {
-        best = { pct, tone, rank, harness: h.label, label: l.label || l.key, resets_at: l.resets_at, host: m.hostname };
-      }
+  machines.forEach(m => {
+    const panels = uaClaudeEntries(m).map(e => ({ acc: e.acc, label: e.name === 'default' ? 'Claude' : `Claude · ${e.name}` }));
+    panels.push({ acc: uaHarness(m, 'codex'), label: 'Codex' });
+    panels.forEach(({ acc, label: harness }) => {
+      if (!acc || acc.limits_status !== 'ok' || !Array.isArray(acc.limits)) return;
+      acc.limits.forEach(l => {
+        const pct = Number(l.used_pct);
+        if (!isFinite(pct)) return;
+        const tone = uaMeterTone(l, pct), rank = UA_TONE_RANK[tone] + (l.status === 'rejected' ? 1 : 0);
+        if (!best || rank > best.rank || (rank === best.rank && pct > best.pct)) {
+          best = { pct, tone, rank, harness, label: l.label || l.key, resets_at: l.resets_at, host: m.hostname };
+        }
+      });
     });
-  }));
+  });
   return best;
+}
+
+// Claude logins of a machine: the default one (harnesses.claude) first, then named profiles.
+function uaClaudeEntries(m) {
+  const list = [{ name: 'default', acc: uaHarness(m, 'claude'), status: 'ok', configDir: '' }];
+  (Array.isArray(m.claude_profiles) ? m.claude_profiles : []).slice(0, 10).forEach(p => {
+    if (!p || typeof p.name !== 'string' || !p.name || p.name === 'default') return;
+    list.push({ name: p.name, acc: p.claude && typeof p.claude === 'object' ? p.claude : null, status: p.status, configDir: typeof p.config_dir === 'string' ? p.config_dir : '' });
+  });
+  return list;
 }
 
 function uaLatestProbe(machines) {
@@ -313,6 +332,9 @@ function uaRender() {
     host.replaceChildren(frag);
     return;
   }
+  const act = document.activeElement;
+  const keep = act && host.contains(act) && act.closest('.ua-add') ? act : null;
+  const sel = keep && typeof keep.selectionStart === 'number' ? [keep.selectionStart, keep.selectionEnd] : null;
   const machines = [...d.machines].sort((a, b) =>
     (b.online ? 1 : 0) - (a.online ? 1 : 0) || String(a.hostname || '').localeCompare(String(b.hostname || '')));
   frag.appendChild(uaRenderHeader(d, machines));
@@ -327,6 +349,10 @@ function uaRender() {
     frag.appendChild(list);
   }
   host.replaceChildren(frag);
+  if (keep && keep.isConnected) {
+    keep.focus();
+    if (sel) { try { keep.setSelectionRange(sel[0], sel[1]); } catch {} }
+  }
   if (!uaState.tickTimer) uaState.tickTimer = setInterval(uaTick, 30000);
 }
 
@@ -477,8 +503,15 @@ function uaRenderMachine(m) {
   card.appendChild(head);
 
   const grid = uaEl('div', 'ua-harnesses');
-  UA_HARNESSES.forEach(h => grid.appendChild(uaRenderHarness(h, uaHarness(m, h.id), m.probed_at)));
+  const entries = uaClaudeEntries(m);
+  const showNames = entries.length > 1 || m.can_manage === true;
+  entries.forEach(e => grid.appendChild(uaRenderHarness(UA_HARNESSES[0], e.acc, m.probed_at, {
+    profile: showNames ? e.name : null, status: e.status, configDir: e.configDir, footer: panel => uaClaudeFooter(panel, m, e),
+  })));
+  grid.appendChild(uaRenderHarness(UA_HARNESSES[1], uaHarness(m, 'codex'), m.probed_at));
   card.appendChild(grid);
+  const tools = uaProfileTools(m, entries);
+  if (tools) card.appendChild(tools);
 
   const agents = Array.isArray(m.agents) ? m.agents : [];
   if (agents.length) card.appendChild(uaRenderAgents(agents));
@@ -495,30 +528,57 @@ function uaLimitsCarried(acc, probedAt) {
   return !!(checked && probed && probed - checked > 60000);
 }
 
-function uaRenderHarness(h, acc, probedAt) {
+function uaRenderHarness(h, acc, probedAt, opts = {}) {
   const panel = uaEl('section', 'ua-harness');
-  panel.setAttribute('aria-label', h.label);
+  panel.setAttribute('aria-label', opts.profile ? `${h.label} profile ${opts.profile}` : h.label);
+  uaFillHarness(panel, h, acc, probedAt, opts);
+  if (opts.footer) opts.footer(panel, acc);
+  return panel;
+}
+
+const UA_PROFILE_STATUS = { missing: 'Profile folder not found', invalid: 'Profile folder can’t be used' };
+
+function uaFillHarness(panel, h, acc, probedAt, opts) {
   const top = uaEl('div', 'ua-harness-top');
   top.appendChild(uaEl('span', 'ua-harness-name', h.label));
+  if (opts.profile) {
+    const chip = uaEl('span', 'ua-profile', opts.profile);
+    if (opts.configDir) chip.title = opts.configDir;
+    top.appendChild(chip);
+  }
   if (acc && acc.installed !== false && acc.version) top.appendChild(uaEl('span', 'ua-harness-version', 'v' + String(acc.version).replace(/^v/, '')));
   const plan = acc && acc.logged_in ? uaPlan(acc.account?.plan) : '';
   if (plan) top.appendChild(uaEl('span', 'ua-plan', plan));
   panel.appendChild(top);
 
+  if (UA_PROFILE_STATUS[opts.status]) {
+    panel.classList.add('is-quiet');
+    panel.appendChild(uaEl('p', 'ua-state', UA_PROFILE_STATUS[opts.status]));
+    if (opts.configDir) panel.appendChild(uaEl('p', 'ua-hint ua-path', opts.configDir));
+    return;
+  }
+  if (opts.profile && opts.profile !== 'default' && !acc) {
+    panel.classList.add('is-quiet');
+    panel.appendChild(uaEl('p', 'ua-state', 'Not signed in yet'));
+    if (opts.configDir) panel.appendChild(uaEl('p', 'ua-hint ua-path', opts.configDir));
+    return;
+  }
   if (!acc || acc.installed === false) {
     panel.classList.add('is-quiet');
     panel.appendChild(uaEl('p', 'ua-state', 'Not installed'));
-    return panel;
+    return;
   }
   if (!acc.logged_in) {
     panel.classList.add('is-quiet');
     panel.appendChild(uaEl('p', 'ua-state', 'Not logged in'));
-    const hint = uaEl('p', 'ua-hint');
-    hint.appendChild(document.createTextNode('Run '));
-    hint.appendChild(uaEl('code', null, h.login));
-    hint.appendChild(document.createTextNode(' on this machine.'));
-    panel.appendChild(hint);
-    return panel;
+    if (!opts.footer) {
+      const hint = uaEl('p', 'ua-hint');
+      hint.appendChild(document.createTextNode('Run '));
+      hint.appendChild(uaEl('code', null, h.login));
+      hint.appendChild(document.createTextNode(' on this machine.'));
+      panel.appendChild(hint);
+    }
+    return;
   }
 
   const a = acc.account || {};
@@ -580,7 +640,6 @@ function uaRenderHarness(h, acc, probedAt) {
     credits.appendChild(uaEl('span', 'ua-credits-value', String(balance)));
     panel.appendChild(credits);
   }
-  return panel;
 }
 
 // Only Codex reports token_expired; Claude limits come from agent sessions, which refresh their own login.
@@ -664,4 +723,213 @@ function uaRenderAgents(agents) {
   });
   wrap.appendChild(list);
   return wrap;
+}
+
+// ── Claude profiles: sign in / out, add, remove ─────────────────────────────
+function uaManageReason(m) {
+  if (!m.online) return 'No agent is online on this machine.';
+  return (typeof m.manage_reason === 'string' && m.manage_reason) || 'Update the agent on this machine to manage Claude profiles.';
+}
+
+function uaPanelKey(m, name) { return `${m.machine_id}\u0000${name}`; }
+
+function uaSetPanelMsg(m, name, text) {
+  const key = uaPanelKey(m, name);
+  if (text) uaState.panelMsg.set(key, text);
+  else uaState.panelMsg.delete(key);
+  uaRenderIfVisible();
+}
+
+function uaUsedByText(list) {
+  const labels = (Array.isArray(list) ? list : []).map(u => u && typeof u.label === 'string' ? u.label : '').filter(Boolean);
+  return labels.length ? 'Used by ' + labels.join(', ') : 'Not used by any agent';
+}
+
+function uaActButton(label, onClick, { disabled = false, reason = '', ghost = '' } = {}) {
+  const b = uaEl('button', 'ua-act', label);
+  b.type = 'button';
+  if (ghost) b.dataset.ghost = ghost;
+  b.disabled = disabled;
+  if (disabled && reason) b.title = reason;
+  b.addEventListener('click', onClick);
+  return b;
+}
+
+// Destructive actions confirm on a second click; both labels sit in hidden ghosts so the width never shifts.
+function uaConfirmButton(label, confirmLabel, onConfirm, opts = {}) {
+  let armed = false, timer = null;
+  const disarm = () => { armed = false; b.textContent = label; b.classList.remove('is-armed'); clearTimeout(timer); };
+  const b = uaActButton(label, async () => {
+    if (!armed) {
+      armed = true; b.textContent = confirmLabel; b.classList.add('is-armed');
+      timer = setTimeout(disarm, 4000);
+      return;
+    }
+    clearTimeout(timer);
+    b.disabled = true;
+    try { await onConfirm(); } finally { if (b.isConnected) { b.disabled = false; disarm(); } }
+  }, { ...opts, ghost: label });
+  b.dataset.ghost2 = confirmLabel;
+  b.classList.add('ua-act--danger');
+  b.addEventListener('blur', () => { if (armed && !b.disabled) disarm(); });
+  return b;
+}
+
+function uaClaudeFooter(panel, m, e) {
+  const named = e.name !== 'default';
+  const acc = e.acc;
+  if (!named && (!acc || acc.installed === false)) return;
+  const usedBy = m.claude_used_by && typeof m.claude_used_by === 'object' ? m.claude_used_by[e.name] : undefined;
+  if (Array.isArray(usedBy)) panel.appendChild(uaEl('p', 'ua-used-by', uaUsedByText(usedBy)));
+  const msg = uaState.panelMsg.get(uaPanelKey(m, e.name));
+  if (msg) {
+    const note = uaEl('p', 'ua-hint ua-hint--warn', msg);
+    note.setAttribute('role', 'alert');
+    panel.appendChild(note);
+  }
+  const canAct = named ? m.can_manage === true && m.online : !!m.online;
+  const reason = canAct ? '' : uaManageReason(m);
+  const target = { machine_id: m.machine_id, profile: e.name, hostname: m.hostname || '' };
+  const row = uaEl('div', 'ua-actions');
+  const active = typeof clActiveFor === 'function' ? clActiveFor(m.machine_id, e.name) : null;
+  const broken = !!UA_PROFILE_STATUS[e.status];
+  if (active) {
+    row.appendChild(uaActButton('Continue sign-in', () => clOpenLogin(active.id)));
+  } else if (!broken) {
+    const signedIn = !!(acc && acc.logged_in);
+    row.appendChild(uaActButton(signedIn ? 'Sign in again' : 'Sign in', () => {
+      uaSetPanelMsg(m, e.name, null);
+      clStartLogin(target);
+    }, { disabled: !canAct, reason }));
+    if (signedIn) {
+      row.appendChild(uaConfirmButton('Sign out', 'Confirm sign out', async () => {
+        const res = await clLogout(m.machine_id, e.name);
+        if (res.ok) { uaSetPanelMsg(m, e.name, null); showToast(`Signed out of Claude profile ${e.name} on ${m.hostname || 'this machine'}`); }
+        else uaSetPanelMsg(m, e.name, `Couldn’t sign out: ${res.error}`);
+      }, { disabled: !canAct, reason }));
+    }
+  }
+  if (named) {
+    row.appendChild(uaConfirmButton('Remove profile', 'Confirm remove', () => uaRemoveProfile(m, e.name), { disabled: !canAct, reason }));
+  }
+  if (row.children.length) panel.appendChild(row);
+}
+
+async function uaRemoveProfile(m, name) {
+  const res = await clRequest('DELETE', '/api/claude-profiles', { machine_id: m.machine_id, name });
+  if (res.ok) {
+    uaSetPanelMsg(m, name, null);
+    showToast(`Removed Claude profile ${name}. Its folder and login stay on ${m.hostname || 'the machine'}.`);
+    uaLoad();
+    return;
+  }
+  if (res.status === 409 && Array.isArray(res.data?.used_by) && res.data.used_by.length) {
+    uaSetPanelMsg(m, name, `${uaUsedByText(res.data.used_by)}. Pick another Claude profile for them first.`);
+    return;
+  }
+  uaSetPanelMsg(m, name, `Couldn’t remove: ${res.error}`);
+}
+
+function uaProfileTools(m, entries) {
+  const def = entries[0].acc;
+  if ((!def || def.installed === false) && entries.length < 2) return null;
+  const wrap = uaEl('div', 'ua-profile-tools');
+  const canAdd = m.can_manage === true && m.online && entries.length < 11;
+  const form = uaState.addForms.get(m.machine_id);
+  if (form) {
+    wrap.appendChild(form.el);
+    form.sync(canAdd);
+    return wrap;
+  }
+  const reason = entries.length >= 11 ? 'A machine can have up to 10 Claude profiles.' : (canAdd ? '' : uaManageReason(m));
+  const add = uaActButton('Add Claude profile', () => uaOpenAddForm(m), { disabled: !canAdd, reason });
+  add.classList.add('ua-act--add');
+  wrap.appendChild(add);
+  if (!canAdd && reason) wrap.appendChild(uaEl('span', 'ua-manage-note', reason));
+  return wrap;
+}
+
+function uaOpenAddForm(m) {
+  const machineId = m.machine_id;
+  const hostname = m.hostname || '';
+  const el = uaEl('form', 'ua-add');
+  el.noValidate = true;
+  el.setAttribute('aria-label', `New Claude profile on ${hostname || 'this machine'}`);
+  el.appendChild(uaEl('div', 'ua-add-title', 'New Claude profile'));
+  el.appendChild(uaEl('p', 'ua-add-note', 'A profile is a separate Claude login with its own settings, CLAUDE.md, skills and MCP servers. Nothing is copied from the default profile.'));
+  const uid = machineId.replace(/[^a-z0-9]/gi, '').slice(0, 16) || 'm';
+  const field = (label, input, hint) => {
+    const f = uaEl('div', 'ua-add-field');
+    const l = uaEl('label', 'ua-add-label', label);
+    l.htmlFor = input.id;
+    f.append(l, input);
+    if (hint) { const h = uaEl('span', 'ua-add-hint', hint); h.id = input.id + '-hint'; input.setAttribute('aria-describedby', h.id); f.appendChild(h); }
+    return f;
+  };
+  const name = uaEl('input', 'ua-add-input');
+  name.id = `ua-add-name-${uid}`; name.name = 'claude-profile-name'; name.type = 'text';
+  name.maxLength = 32; name.autocomplete = 'off'; name.spellcheck = false; name.placeholder = 'work';
+  name.setAttribute('autocapitalize', 'off');
+  const dir = uaEl('input', 'ua-add-input ua-add-input--path');
+  dir.id = `ua-add-dir-${uid}`; dir.name = 'claude-profile-folder'; dir.type = 'text';
+  dir.maxLength = 512; dir.autocomplete = 'off'; dir.spellcheck = false; dir.placeholder = '~/.claude-work';
+  dir.setAttribute('autocapitalize', 'off');
+  const row = uaEl('div', 'ua-add-row');
+  row.append(
+    field('Name', name, 'Lowercase letters, digits, - and _.'),
+    field('Folder (optional)', dir, 'Inside your home folder. Empty = ~/.claude-<name>.'),
+  );
+  el.appendChild(row);
+  const err = uaEl('p', 'ua-add-error');
+  err.setAttribute('role', 'alert');
+  err.hidden = true;
+  el.appendChild(err);
+  const btns = uaEl('div', 'ua-add-btns');
+  const submit = uaEl('button', 'h-btn-primary ua-add-submit', 'Add and sign in');
+  submit.type = 'submit';
+  submit.dataset.ghost = 'Adding…';
+  const cancel = uaEl('button', 'h-btn-secondary', 'Cancel');
+  cancel.type = 'button';
+  btns.append(submit, cancel);
+  el.appendChild(btns);
+
+  let busy = false, allowed = true;
+  const showErr = t => { err.textContent = t || ''; err.hidden = !t; };
+  const sync = canAdd => {
+    allowed = canAdd;
+    submit.disabled = busy || !canAdd;
+    submit.title = canAdd ? '' : uaManageReason(uaState.data?.machines.find(x => x.machine_id === machineId) || { online: false });
+  };
+  name.addEventListener('input', () => {
+    showErr('');
+    dir.placeholder = `~/.claude-${name.value.trim() || 'work'}`;
+  });
+  dir.addEventListener('input', () => showErr(''));
+  const close = () => {
+    uaState.addForms.delete(machineId);
+    uaRenderIfVisible();
+    document.querySelector(`.ua-machine[data-machine-id="${CSS.escape(machineId)}"] .ua-act--add`)?.focus();
+  };
+  cancel.addEventListener('click', close);
+  el.addEventListener('keydown', e => { if (e.key === 'Escape' && !e.isComposing) { e.preventDefault(); e.stopPropagation(); close(); } });
+  el.addEventListener('submit', async e => {
+    e.preventDefault();
+    if (busy || !allowed) return;
+    const n = name.value.trim();
+    const d = dir.value.trim();
+    if (!CL_NAME_RE.test(n)) { showErr('Use 1–32 lowercase letters, digits, - or _, starting with a letter or digit.'); name.focus(); return; }
+    if (n === 'default') { showErr('“default” is the machine’s own login. Pick another name.'); name.focus(); return; }
+    busy = true; sync(allowed); submit.textContent = 'Adding…'; showErr('');
+    const body = { machine_id: machineId, name: n };
+    if (d) body.config_dir = d;
+    const res = await clRequest('POST', '/api/claude-profiles', body);
+    busy = false; submit.textContent = 'Add and sign in'; sync(allowed);
+    if (!res.ok) { showErr(res.error); name.focus(); return; }
+    uaState.addForms.delete(machineId);
+    uaLoad();
+    clStartLogin({ machine_id: machineId, profile: n, hostname });
+  });
+  uaState.addForms.set(machineId, { el, sync });
+  uaRenderIfVisible();
+  name.focus();
 }
