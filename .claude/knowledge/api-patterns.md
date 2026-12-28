@@ -881,6 +881,23 @@ Which Claude / Codex account each agent machine is logged into + plan-limit usag
 - **REST (owner session only, not in agent-scope):** `GET /api/usage/accounts` → `{ machines[], accounts, mismatch }`; `POST /api/usage/accounts/refresh { machine_id? }` waits up to 20 s (`HARNESS_ACCOUNTS_WAIT_MS`) and returns the same payload. Browser broadcast `harness_accounts_updated { machine_id }` when a probe starts, when a snapshot is stored, and when a probe ends without one (timeout/disconnect) — so `refreshing` is always current in an open tab.
 - Claude entry fields beyond the probe: `limits[].status` (`allowed` / `allowed_warning` / `rejected` / null), `source` (`session` / `ping` / null), `observed_at`, `rate_limit_status`, `overage { status, is_using, disabled_reason }`; Claude `credits` is always null.
 
+### Claude Profiles, sign-in, sign-out (task #59) — owner session only (not in `lib/agent-scope.js`; agent credentials → 401/403)
+
+| Call | Result |
+|---|---|
+| `POST /api/claude-profiles` `{machine_id,name,config_dir?}` | 201 `{name,config_dir}` (agent writes its registry via WS `claude_profile_add`); 400 validation; 409 exists / no online agent with feature `claude_profiles`; 504 agent silent |
+| `DELETE /api/claude-profiles` `{machine_id,name}` | 200; 409 `{error, used_by:[{actor_id,sub_agent_id,label}]}` while an agent or sub-agent SELECTS it (stored value) |
+| `POST /api/claude-login` `{machine_id,profile,room_id?}` | 201 login (with `room_id` the room gets one "sign-in started" line); 200 the running one; 409 offline / too old (older agent: `default` only) |
+| `GET /api/claude-login` | `{ logins }` active ones plus those that ended in the last 10 minutes (no `url`), so a page that was disconnected reads the real result |
+| `POST /api/claude-login/:id/code` `{code}` | 202; 400 (≤512, one line); 404; 409 wrong state |
+| `DELETE /api/claude-login/:id` | cancel (agent gets `reauth_cancel`) |
+| `POST /api/claude-logout` `{machine_id,profile,room_id?}` | 200 (with `room_id` the room gets one result line); 409 no capable agent; 502 failed / silent |
+
+Login object (also WS broadcast `claude_login_update { login }`): `{id,machine_id,hostname,profile,state,url,error,room_id}`, state `starting|url|verifying|done|failed|cancelled|timeout`.
+- **Agent WS**: server → agent `reauth_request {login_id,profile}`, `reauth_code {login_id,profile,code}`, `reauth_cancel {login_id,profile}`, `logout_request {request_id,profile}`, `claude_profile_add {request_id,name,config_dir?}`, `claude_profile_remove {request_id,name}`; agent → server `reauth_url {login_id,profile,url}`, `reauth_complete {login_id,profile,success,code,error?,timed_out?}`, `logout_complete {request_id,profile,success,error?}`, `claude_profile_result {request_id,ok,profile?|status,error}`. Answers are accepted only from the actor that was asked. An older agent gets/sends the legacy forms without ids (default profile only).
+- **Room commands (human only)**: `/reauth [@Label]`, `/logout [@Label]` → the effective (machine, profile) of that agent / linked sub-agent; without a label the distinct targets of the room's claude agents + enabled linked sub-agents: one → run, several → WS `claude_login_choose {room_id,action,targets:[{machine_id,hostname,profile,labels}]}` and nothing starts. `REAUTH:<code>` / `REAUTH:<profile>:<code>` is ALWAYS intercepted in `handleHumanMessage` (non-automation), routed to the room's waiting login, never stored.
+- **Accounts**: `harness_accounts` gains `claude_profiles` (+ `claude_profiles_error`), `harness_rate_limits` gains `profile` (throttled per profile on both sides), `harness_accounts_request` may carry `ping_profiles` (stale named profiles, manual refresh only). `GET /api/usage/accounts` machines gain `claude_profiles`, `claude_used_by` (`{default:[…], <name>:[…]}`, every profile has a key), `can_manage`, `manage_reason` (null when manageable), `claude_profiles_error`; the mismatch warning compares default logins only. `GET /api/actors` gains `claude_profile` and `claude_profiles` (names of the agent's machine, null = unknown).
+
 ---
 
 ### Export

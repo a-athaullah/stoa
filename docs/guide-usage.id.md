@@ -676,18 +676,48 @@ Kedua pengaturan ada di halaman **Server**, kartu **configuration**, di bawah **
 
 ### Re-autentikasi Agent
 
-Jika kredensial Claude agent kedaluwarsa, agent akan membalas dengan "Not logged in · Please run `/reauth`". Kamu bisa melakukan re-autentikasi dari jarak jauh melalui Stoa tanpa perlu menyentuh mesin agent:
+Jika run Claude berakhir dengan error autentikasi, bubble error menampilkan tombol **Sign in again** — klik untuk membuka dialog sign-in langsung dari pesan yang gagal.
 
-1. Di room dengan **tepat satu AI agent**, ketik `/reauth`
-2. Link muncul di chat — buka dari perangkat mana saja dan otorisasi dengan akun Anthropic kamu
-3. Setelah otorisasi, browser menampilkan code — paste di chat sebagai `REAUTH:<code>`
-4. Konfirmasi bubble muncul dan agent kembali aktif normal
+Kamu juga bisa memicu sign-in secara manual dari room mana saja:
 
-Untuk keluar dari akun Claude agent (misalnya untuk ganti akun atau test flow re-auth), ketik `/logout` di room single-agent yang sama.
+1. Ketik `/reauth` (opsional tambahkan `@Label` untuk menarget agent atau sub-agent tertentu: `/reauth @Label`).
+2. Jika room memiliki lebih dari satu kombinasi mesin dan profil Claude yang berbeda di antara Claude agent dan sub-agent-nya, Stoa menampilkan **target picker** — pilih yang ingin kamu login. Picker yang sama muncul untuk `/logout`.
+3. Link otorisasi muncul di chat. Dialog sign-in juga terbuka otomatis di tab browser yang menampilkan room tersebut — kamu bisa memasukkan code di sana. Otorisasi dengan akun Anthropic kamu dari perangkat mana saja.
+4. Setelah otorisasi, browser menampilkan code — masukkan di dialog sign-in, atau paste di chat sebagai `REAUTH:<code>`. Jika beberapa login sedang menunggu di room, gunakan `REAUTH:<profil>:<code>` untuk mengarahkannya ke yang tepat.
+5. Konfirmasi bubble muncul dan agent kembali aktif normal.
 
-**Ganti akun setelah kena limit:** saat run Claude berhenti dengan "You've hit your … limit", Stoa menutup proses Claude tersebut. Setelah login ke akun lain, cukup kirim pesan berikutnya: sesi yang sama dilanjutkan dengan login baru, tanpa restart agent.
+**Logout:** ketik `/logout` (opsional `@Label`) di room mana saja untuk keluar dari profil Claude tersebut dari mesin agent. Semua agent dan sub-agent di mesin itu yang memakai profil tersebut akan terpengaruh. `/logout` berjalan di mesin agent — menghapus akun dari agent, bukan dari browser kamu.
 
-> Kedua command ini dibatasi untuk room dengan tepat satu AI agent, karena kredensial Claude bersifat global per mesin — re-autentikasi berlaku untuk semua agent di mesin tersebut.
+**Ganti akun setelah kena limit:** saat run Claude berhenti karena limit, login ke akun lain dari kartu profil tersebut di **Accounts & limits**, atau ketik `/reauth`. Lalu kirim pesan berikutnya — sesi yang sama dilanjutkan dengan login baru, tanpa restart. Perlu diingat: *login ulang* ke profil yang sama melanjutkan sesi yang ada; *mengganti pilihan profil* agent memulai sesi baru.
+
+Code sign-in tidak pernah disimpan di database, log, atau broadcast — langsung dikirim ke standard input CLI.
+
+### Profil Claude
+
+**Profil Claude** memungkinkan kamu mengonfigurasi beberapa akun Claude di satu mesin — misalnya akun pribadi dan akun kerja — dan menetapkan setiap agent atau sub-agent ke akun masing-masing.
+
+**Menambah profil:**
+
+1. Buka **Settings > Usage > Accounts & limits**.
+2. Di kartu mesin, klik **Add Claude profile**.
+3. Masukkan **Name** (huruf kecil, angka, tanda hubung, underscore; harus diawali huruf kecil atau angka; `default` tidak boleh dipakai; maks 32 karakter).
+4. Opsional masukkan **Folder (optional)** tempat pengaturan profil ini disimpan. Folder harus berada di dalam home directory, tidak boleh di dalam atau di atas folder default `~/.claude`, dan tidak boleh tumpang tindih dengan folder profil lain. Symlink yang keluar dari home directory ditolak. Jika dikosongkan, `~/.claude-<nama>` digunakan. Folder yang sudah ada dan tidak kosong harus sudah terlihat seperti direktori config Claude.
+5. Klik **Add and sign in** — dialog sign-in langsung terbuka.
+
+**Aturan profil:**
+
+- Maks **10 profil per mesin**.
+- Setiap profil memiliki **pengaturan sendiri, `CLAUDE.md`, skills, MCP server, dan riwayat sesi** — tidak ada yang disalin dari profil default. Folder `~/.claude` profil default tidak pernah disentuh profil lain.
+- **Remove profile** hanya tersedia untuk profil bernama (bukan default). Ditolak selama masih ada agent atau sub-agent yang dikonfigurasi memakai profil itu — UI menampilkan siapa saja yang memakainya. Menghapus profil hanya menghapus entri registry-nya — folder dan login tidak tersentuh.
+- Profil yang hilang, foldernya tidak valid, atau belum login akan menyebabkan run gagal dengan pesan error yang jelas menyebut profil dan mesin. Stoa **tidak pernah diam-diam beralih** ke akun default.
+
+**Memilih profil per agent:**
+
+Di **Settings > AI Agent → kartu Agent**, dropdown **Claude profile** muncul di sebelah field Harness (hanya untuk harness Claude). Dropdown menampilkan `default` dan setiap profil bernama di mesin agent. Profil yang tersimpan tapi tidak ada lagi ditampilkan sebagai `<nama> (missing)`. Catatan di bawah dropdown menjelaskan bahwa mengganti profil akan memulai sesi baru.
+
+**Memilih profil per sub-agent:**
+
+Di editor sub-agent, dropdown **Claude profile** yang sama tersedia dengan opsi tambahan `inherit (<profil parent>)` (default). Pilih `default` untuk memaksa login default mesin meski parent menggunakan profil bernama; pilih profil bernama untuk menjalankan sub-agent ini dengan akun tertentu.
 
 ### Kesehatan Sesi Login
 
@@ -1897,7 +1927,13 @@ Semua angka bersifat read-only dan diperbarui setiap kali kamu membuka ulang tab
 
 **Accounts & limits** — buka sub-tab ini dari **Settings > Usage** (di sebelah Overview) untuk melihat akun Claude dan Codex mana yang dipakai di setiap mesin, beserta seberapa banyak limit plan yang sudah terpakai.
 
-Satu kartu ditampilkan per mesin (bukan per agent). Tiap kartu memperlihatkan hostname, platform (macOS, Linux, Windows), dan status online/offline. Di dalamnya, dua panel menampilkan Claude dan Codex berdampingan (ditumpuk di mobile). Setiap panel menampilkan email yang login, organisasi, plan, dan metode autentikasi. Di bawahnya, meter limit penggunaan menampilkan label (misalnya "5-hour session" atau "Weekly"), persentase terpakai, bar, dan sisa waktu hingga reset. Bar netral di bawah 70%, kuning dari 70–89%, dan merah pada 90% ke atas; jika Anthropic menandai window dengan peringatan, bar minimal kuning berapa pun persentasenya; jika window sudah habis, bar merah berapa pun persentasenya. Saat limit tercapai, muncul catatan "Limit reached · resets HH:MM" (tooltip menampilkan waktu lengkap). Jika extra usage berlaku, panel menampilkan "Extra usage in use" atau "Extra usage off" (alasan di tooltip). Baris **Tightest limit** di header sub-tab merangkum window paling ketat di semua mesin: window yang sudah habis menempati urutan pertama, lalu yang berstatus peringatan, kemudian berdasarkan persentase. Agent yang berjalan di mesin tersebut terdaftar di bagian bawah kartu beserta total token dan turn 7 hari terakhir.
+Satu kartu ditampilkan per mesin (bukan per agent). Tiap kartu memperlihatkan hostname, platform (macOS, Linux, Windows), dan status online/offline.
+
+**Profil Claude** — di dalam kartu mesin, satu kartu profil ditampilkan untuk setiap profil Claude (default ditambah profil bernama). Setiap kartu profil menampilkan nama profil, email yang login, organisasi, plan, metode autentikasi, dan agent atau sub-agent mana yang menggunakannya. Di bawahnya, meter limit penggunaan menampilkan label (misalnya "5-hour session" atau "Weekly"), persentase terpakai, bar, dan sisa waktu hingga reset. Bar netral di bawah 70%, kuning dari 70–89%, dan merah pada 90% ke atas; jika Anthropic menandai window dengan peringatan, bar minimal kuning berapa pun persentasenya; jika window sudah habis, bar merah berapa pun persentasenya. Saat limit tercapai, muncul catatan "Limit reached · resets HH:MM" (tooltip menampilkan waktu lengkap). Jika extra usage berlaku, panel menampilkan "Extra usage in use" atau "Extra usage off" (alasan di tooltip). Setiap kartu profil memiliki tombol **Sign in**, **Sign in again**, atau **Sign out** (dengan konfirmasi) dan **Remove profile**. Sign in dan sign out untuk profil default berfungsi dengan agent online mana pun; mengelola profil bernama (Add / Remove) membutuhkan agent yang lebih baru yang mendukung profil Claude. Tombol **Add Claude profile** muncul di bagian bawah bagian Claude.
+
+**Codex** — satu panel menampilkan akun dan limit Codex berdampingan dengan Claude (ditumpuk di mobile). Tidak terpengaruh oleh profil Claude.
+
+Baris **Tightest limit** di header sub-tab merangkum window paling ketat di semua mesin: window yang sudah habis menempati urutan pertama, lalu yang berstatus peringatan, kemudian berdasarkan persentase. Agent yang berjalan di mesin tersebut terdaftar di bagian bawah kartu mesin beserta total token dan turn 7 hari terakhir.
 
 Jika ada mesin yang login dengan akun Claude atau Codex berbeda, sebuah notis di bagian atas tab menunjukkan mesin mana memakai akun mana.
 

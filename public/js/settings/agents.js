@@ -38,6 +38,52 @@ function _buildHarnessOptions(sel, actor) {
   sel.style.cursor = multi ? 'pointer' : 'not-allowed';
 }
 
+// Claude profile names on the agent's machine; null = unknown (agent offline or too old to report them).
+function _cpNames(actor) {
+  if (!Array.isArray(actor?.claude_profiles)) return null;
+  return actor.claude_profiles.filter(n => typeof n === 'string' && n && n !== 'default');
+}
+
+function _cpLabel(name, names) {
+  if (!name || name === 'default') return 'default';
+  return names && !names.includes(name) ? `${name} (missing)` : name;
+}
+
+// A stored profile that is no longer on the machine stays selected as "<name> (missing)", never silently reset.
+function _cpFillSelect(sel, actor, stored, leading) {
+  const names = _cpNames(actor);
+  sel.replaceChildren();
+  leading.forEach(([value, text]) => {
+    const o = document.createElement('option'); o.value = value; o.textContent = text; sel.appendChild(o);
+  });
+  (names || []).forEach(n => {
+    const o = document.createElement('option'); o.value = n; o.textContent = n; sel.appendChild(o);
+  });
+  if (stored && ![...sel.options].some(o => o.value === stored)) {
+    const o = document.createElement('option'); o.value = stored; o.textContent = _cpLabel(stored, names); sel.appendChild(o);
+  }
+  sel.value = stored || '';
+}
+
+function _cpHintText(actor, base) {
+  return _cpNames(actor) ? base : `${base} Profiles on this machine show up once its agent is online and up to date.`;
+}
+
+function _cpSyncActor(actorId, patch) {
+  const apply = list => { const i = list.findIndex(a => a.id === actorId); if (i >= 0) list[i] = { ...list[i], ...patch }; };
+  apply(settingsActors);
+  apply(allActors);
+}
+
+function _cpInheritText(actor) {
+  return `inherit (${_cpLabel(actor.claude_profile, _cpNames(actor))})`;
+}
+
+// A sub-agent editor left open keeps its unsaved choice; only the text of its inherit option follows the parent.
+function _cpRelabelInherit(root, actor) {
+  root?.querySelectorAll('select[name="subagent-claude-profile"] option[value=""]').forEach(o => { o.textContent = _cpInheritText(actor); });
+}
+
 function _harnessHint(actor) {
   if (!actor.online) return null;
   const cur = actor.adapter || 'claude';
@@ -1353,6 +1399,7 @@ function buildAgentSettingsCard(actor) {
         return;
       }
       actor.adapter = beSel.value;
+      syncCpVisibility();
       const idx = settingsActors.findIndex(a => a.id === actor.id);
       if (idx >= 0) settingsActors[idx] = { ...settingsActors[idx], adapter: beSel.value };
       if (data.default_model_reset) {
@@ -1409,6 +1456,39 @@ function buildAgentSettingsCard(actor) {
   beNotice.style.cssText = 'font-size:11.5px;color:var(--h-amber);margin-top:2px;display:none';
   beGrp.append(mkFieldLbl('harness'), beSelRow, beHint, beNotice);
 
+  const cpGrp = document.createElement('div'); cpGrp.className = 's-field-group s-cp-group'; cpGrp.style.minWidth = 'auto';
+  const cpSel = document.createElement('select');
+  cpSel.className = 's-name-input'; cpSel.name = 'agent-claude-profile'; cpSel.style.cssText = 'width:auto;min-width:130px;cursor:pointer';
+  cpSel.setAttribute('aria-label', 'Claude profile');
+  const cpHint = document.createElement('span'); cpHint.className = 's-field-hint';
+  const fillCpSel = () => {
+    _cpFillSelect(cpSel, actor, actor.claude_profile || '', [['', 'default']]);
+    cpHint.textContent = _cpHintText(actor, 'Changing the profile starts a new session.');
+  };
+  const syncCpVisibility = () => { cpGrp.style.display = (actor.adapter || 'claude') === 'claude' ? '' : 'none'; };
+  fillCpSel();
+  syncCpVisibility();
+  cpSel.addEventListener('change', async () => {
+    const val = cpSel.value || null;
+    cpSel.disabled = true;
+    try {
+      const r = await fetch(`/api/actors/${actor.id}`, {
+        method: 'PATCH', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ claude_profile: val }),
+      });
+      const data = await r.json().catch(() => ({}));
+      if (!r.ok) { showToast(data.error || 'Failed to change Claude profile', { error: true }); fillCpSel(); return; }
+      const saved = data.claude_profile !== undefined ? data.claude_profile : val;
+      actor.claude_profile = saved;
+      _cpSyncActor(actor.id, { claude_profile: saved });
+      _cpRelabelInherit(document.getElementById(`s-sa-form-${actor.id}`), actor);
+      fillCpSel();
+      showToast(`${actor.name} now uses Claude profile ${saved || 'default'}. Its next run starts a new session.`);
+    } catch { showToast('Failed to change Claude profile', { error: true }); fillCpSel(); }
+    finally { cpSel.disabled = false; }
+  });
+  cpGrp.append(mkFieldLbl('Claude profile'), cpSel, cpHint);
+
   const langGrp = document.createElement('div'); langGrp.className = 's-field-group'; langGrp.style.minWidth = 'auto';
   const langSel = document.createElement('select');
   langSel.className = 's-name-input'; langSel.name = 'agent-lang'; langSel.style.cssText = 'width:auto;min-width:130px;cursor:pointer';
@@ -1427,7 +1507,7 @@ function buildAgentSettingsCard(actor) {
   const nameHint = document.createElement('span'); nameHint.className = 's-field-hint'; nameHint.textContent = 'name shown in all rooms';
   nameGrp.append(mkFieldLbl('name'), nameInp, nameHint);
 
-  fieldRow.append(beGrp, langGrp, nameGrp);
+  fieldRow.append(beGrp, cpGrp, langGrp, nameGrp);
   body.appendChild(fieldRow);
 
   const cliGrp = document.createElement('div'); cliGrp.className = 's-field-group s-cli-group';
@@ -1618,6 +1698,14 @@ function buildSubAgentsSection(actor) {
       syncModelHint();
     });
     const harnField = saMakeField('harness', harnSel, 'override parent harness for this worker');
+    const cpSel = document.createElement('select'); cpSel.name = 'subagent-claude-profile'; cpSel.style.cssText = 'padding:8px 12px;border-radius:8px;height:36px;box-sizing:border-box;background:var(--h-surface);border:1px solid var(--h-hair-soft);font-family:var(--h-sans);font-size:13px;color:var(--h-ink);outline:none;width:100%;cursor:pointer';
+    cpSel.setAttribute('aria-label', 'Claude profile');
+    _cpFillSelect(cpSel, actor, existing?.claude_profile || '', [['', _cpInheritText(actor)], ['default', 'default']]);
+    const cpField = saMakeField('Claude profile', cpSel, _cpHintText(actor, 'which Claude login this worker uses — changing it starts a new session.'));
+    const cpVisible = () => (selectedHarness || parentHarness) === 'claude';
+    const syncCpField = () => { cpField.style.display = cpVisible() ? 'flex' : 'none'; };
+    syncCpField();
+    harnSel.addEventListener('change', syncCpField);
     const btns = document.createElement('div'); btns.style.cssText = 'display:flex;align-items:center;gap:10px;padding-top:2px';
     const saveF = document.createElement('button'); saveF.style.cssText = 'background:var(--h-ink);color:var(--h-bg);border:none;padding:8px 20px;border-radius:999px;font-family:var(--h-sans);font-size:13px;cursor:pointer'; saveF.textContent = existing ? 'save' : 'create sub-agent';
     const cancelF = document.createElement('button'); cancelF.style.cssText = 'background:transparent;border:1px solid var(--h-hairline);color:var(--h-ink-mute);font-family:var(--h-sans);font-size:13px;padding:7px 16px;border-radius:999px;cursor:pointer'; cancelF.textContent = 'cancel'; cancelF.addEventListener('click', () => saShowForm(false));
@@ -1632,6 +1720,7 @@ function buildSubAgentsSection(actor) {
       try {
         const picked = _saSelectedModel(modelSel);
         const body = { label, tier: selectedTier, model: picked.model, model_platform_id: picked.platformId, system_prompt: spInp.value.trim() || null, role: roleInp.value.trim() || null, description: descInp.value.trim() || null, harness: selectedHarness };
+        if (cpVisible()) body.claude_profile = cpSel.value || null;
         const r = existing
           ? await fetch(`/api/sub-agents/${existing.id}`, { method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) })
           : await fetch(`/api/actors/${actor.id}/sub-agents`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
@@ -1645,7 +1734,7 @@ function buildSubAgentsSection(actor) {
         saShowForm(false); saLoadListWithCache();
       } catch { showToast('Failed to save sub-agent', { error: true }); saveF.disabled = false; }
     });
-    const appendItems2 = [fh, grid, tierField, roleField, descField, spField, harnField];
+    const appendItems2 = [fh, grid, tierField, roleField, descField, spField, harnField, cpField];
     if (existing) {
       appendItems2.push(saMakeField('avatar', _saBuildAvatarEditor(existing, saShade, upd => { existing.avatar_color = upd.avatar_color; existing.avatar_symbol = upd.avatar_symbol; existing.avatar_url = upd.avatar_url; }), 'color, symbol, or image'));
       appendItems2.push(saMakeField('memory', _saBuildMemoryEditor(existing), 'notes this sub-agent updates after tasks'));
@@ -1685,6 +1774,7 @@ function buildSubAgentsSection(actor) {
       line1.append(lbl, saMakeTierChip(sa.tier, dim));
       if (sa.model) { const mp = document.createElement('span'); mp.style.cssText = 'font-family:ui-monospace,Menlo,monospace;font-size:11.5px;color:var(--h-ink-faint);padding:2px 7px;border-radius:6px;background:color-mix(in srgb, var(--h-ink) 7%, var(--h-surface))'; mp.textContent = _saModelChipText(sa); line1.appendChild(mp); }
       if (sa.harness) { const hp = document.createElement('span'); hp.style.cssText = 'font-family:var(--h-sans);font-size:11px;color:var(--h-ink-faint);padding:2px 6px;border-radius:6px;border:1px solid var(--h-hair-soft)'; hp.textContent = HARNESS_LABELS[sa.harness] || sa.harness; line1.appendChild(hp); }
+      if (sa.claude_profile && (sa.harness || actor.adapter || 'claude') === 'claude') { const cp = document.createElement('span'); cp.style.cssText = 'font-family:var(--h-sans);font-size:11px;color:var(--h-ink-faint);padding:2px 6px;border-radius:6px;border:1px solid var(--h-hair-soft)'; cp.textContent = 'profile ' + _cpLabel(sa.claude_profile, _cpNames(actor)); cp.title = 'Claude profile'; line1.appendChild(cp); }
       const roleChip = _saMakeRoleChip(sa); if (roleChip) line1.appendChild(roleChip);
       mid.append(line1); const descLine = _saMakeDescLine(sa); if (descLine) mid.appendChild(descLine); row.appendChild(mid);
       const tog = document.createElement('button'); tog.className = 's-notif-toggle' + (sa.enabled ? ' on' : ''); tog.title = sa.enabled ? 'Enabled — click to disable' : 'Disabled — click to enable'; tog.style.flex = '0 0 auto';

@@ -83,6 +83,8 @@ function appendFeedRootRow(m, inner) {
 
   const errorDetail = buildRunErrorDetail(m.result_meta);
   if (errorDetail) col.appendChild(errorDetail);
+  const authAction = typeof buildClaudeAuthAction === 'function' ? buildClaudeAuthAction(m.result_meta, m.room_id) : null;
+  if (authAction) col.appendChild(authAction);
 
   const skillChips = buildSkillRefChips(m.skill_refs);
   if (skillChips) col.appendChild(skillChips);

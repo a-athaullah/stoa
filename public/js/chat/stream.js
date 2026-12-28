@@ -105,6 +105,8 @@ function finalizeMessage(msgId, content, fileUrl, fileName, attachments, aiModel
     if (resultChip) bubble.appendChild(resultChip);
     const errorDetail = buildRunErrorDetail(resultMeta);
     if (errorDetail) bubble.appendChild(errorDetail);
+    const authAction = typeof buildClaudeAuthAction === 'function' ? buildClaudeAuthAction(resultMeta, null) : null;
+    if (authAction) bubble.appendChild(authAction);
     const skillChips = buildSkillRefChips(runSkillRefs[msgId]);
     if (skillChips) bubble.appendChild(skillChips);
     addCopyButtons(bubble);

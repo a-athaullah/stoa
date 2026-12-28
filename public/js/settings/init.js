@@ -18,6 +18,7 @@ function initGlobalWs() {
       if (typeof mcpInvalidate === 'function') mcpInvalidate();
       if (typeof skillsRefreshCache === 'function') skillsRefreshCache();
       if (typeof uaHandleUpdated === 'function') uaHandleUpdated();
+      if (typeof clResync === 'function') clResync();
       if (typeof knResync === 'function') knResync();
       if (typeof kbResync === 'function') kbResync();
     };
@@ -28,6 +29,8 @@ function initGlobalWs() {
         if (typeof uaHandleActorStatus === 'function') uaHandleActorStatus(msg.actor);
       }
       if (msg.type === 'harness_accounts_updated' && typeof uaHandleUpdated === 'function') uaHandleUpdated(msg);
+      if (msg.type === 'claude_login_update' && typeof clHandleUpdate === 'function') clHandleUpdate(msg);
+      if (msg.type === 'claude_login_choose' && typeof clHandleChoose === 'function') clHandleChoose(msg);
       if (msg.type === 'agent_restart_status' && typeof sHandleRestartStatus === 'function') sHandleRestartStatus(msg);
       if (msg.type === 'harness_update_status' && typeof sHandleHarnessUpdateStatus === 'function') sHandleHarnessUpdateStatus(msg);
       if (msg.type === 'agent_env_status' && typeof sHandleEnvStatus === 'function') sHandleEnvStatus(msg);

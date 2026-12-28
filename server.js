@@ -309,6 +309,8 @@ const { setBroadcastReason, getThreadRootPreview, maybeBroadcastError, clearErro
 });
 
 const { sanitizeErrorDetail, errorDetailSummary } = require('./lib/harness-error');
+const { isProfileName: isClaudeProfileName, normalizeStoredProfile, effectiveProfile: effectiveClaudeProfile, DEFAULT_PROFILE: DEFAULT_CLAUDE_PROFILE } = require('./lib/claude-profiles');
+const { createClaudeLogins, validCode: validClaudeLoginCode } = require('./lib/claude-logins');
 
 function sanitizeResultMeta(raw) {
   if (!raw || typeof raw !== 'object') return null;
@@ -327,6 +329,10 @@ function sanitizeResultMeta(raw) {
   if (out.exit_reason === 'error') {
     const detail = sanitizeErrorDetail(raw.error_detail);
     if (detail) out.error_detail = detail;
+    // Claude profile not logged in (task #59): only the profile name comes from the agent; agent_complete
+    // fills machine_id / hostname from what the agent announced (claudeAuthMeta).
+    const prof = raw.claude_auth?.profile;
+    if (prof === 'default' || isClaudeProfileName(prof)) out.claude_auth = { profile: prof };
   }
   return Object.keys(out).length ? JSON.stringify(out) : null;
 }
@@ -362,30 +368,30 @@ function validateConditions(raw) {
 // Session helpers keyed like the partial unique indexes: (participant_id, thread_id) for the main
 // agent (sub_agent_id IS NULL), (participant_id, sub_agent_id, thread_id) for sub-agents.
 // thread_id 0 = room-level session (NOT NULL so the ON CONFLICT upserts can match).
+// → { claude_session_id, claude_profile } or null.
 function getThreadSession(participantId, threadId) {
-  const row = db.prepare('SELECT claude_session_id FROM ai_sessions WHERE participant_id=? AND thread_id=? AND sub_agent_id IS NULL').get(participantId, threadId || 0);
-  return row?.claude_session_id ?? null;
+  return db.prepare('SELECT claude_session_id, claude_profile FROM ai_sessions WHERE participant_id=? AND thread_id=? AND sub_agent_id IS NULL').get(participantId, threadId || 0) || null;
 }
 
 function getSubAgentThreadSession(participantId, subAgentId, threadId) {
-  const row = db.prepare('SELECT claude_session_id FROM ai_sessions WHERE participant_id=? AND sub_agent_id=? AND thread_id=?').get(participantId, subAgentId, threadId || 0);
-  return row?.claude_session_id ?? null;
+  return db.prepare('SELECT claude_session_id, claude_profile FROM ai_sessions WHERE participant_id=? AND sub_agent_id=? AND thread_id=?').get(participantId, subAgentId, threadId || 0) || null;
 }
 
-function saveThreadSession(participantId, claudeSessionId, workdir, threadId) {
+// claudeProfile: the profile the run that produced this id ran under (agent_complete echoes it).
+function saveThreadSession(participantId, claudeSessionId, workdir, threadId, claudeProfile = DEFAULT_CLAUDE_PROFILE) {
   const rp = db.prepare('SELECT room_id FROM room_participants WHERE id=?').get(participantId);
   db.prepare(
-    `INSERT INTO ai_sessions (participant_id, room_id, claude_session_id, workdir, thread_id, status) VALUES (?,?,?,?,?,'idle')
-     ON CONFLICT(participant_id, thread_id) WHERE sub_agent_id IS NULL DO UPDATE SET claude_session_id=excluded.claude_session_id, room_id=excluded.room_id, workdir=excluded.workdir, status='idle', last_active_at=datetime('now')`
-  ).run(participantId, rp?.room_id ?? null, claudeSessionId, workdir || null, threadId || 0);
+    `INSERT INTO ai_sessions (participant_id, room_id, claude_session_id, workdir, thread_id, status, claude_profile) VALUES (?,?,?,?,?,'idle',?)
+     ON CONFLICT(participant_id, thread_id) WHERE sub_agent_id IS NULL DO UPDATE SET claude_session_id=excluded.claude_session_id, room_id=excluded.room_id, workdir=excluded.workdir, claude_profile=excluded.claude_profile, status='idle', last_active_at=datetime('now')`
+  ).run(participantId, rp?.room_id ?? null, claudeSessionId, workdir || null, threadId || 0, claudeProfile);
 }
 
-function saveSubAgentThreadSession(participantId, subAgentId, claudeSessionId, workdir, threadId) {
+function saveSubAgentThreadSession(participantId, subAgentId, claudeSessionId, workdir, threadId, claudeProfile = DEFAULT_CLAUDE_PROFILE) {
   const rp = db.prepare('SELECT room_id FROM room_participants WHERE id=?').get(participantId);
   db.prepare(
-    `INSERT INTO ai_sessions (participant_id, room_id, sub_agent_id, claude_session_id, workdir, thread_id, status) VALUES (?,?,?,?,?,?,'idle')
-     ON CONFLICT(participant_id, sub_agent_id, thread_id) WHERE sub_agent_id IS NOT NULL DO UPDATE SET claude_session_id=excluded.claude_session_id, room_id=excluded.room_id, workdir=excluded.workdir, status='idle', last_active_at=datetime('now')`
-  ).run(participantId, rp?.room_id ?? null, subAgentId, claudeSessionId, workdir || null, threadId || 0);
+    `INSERT INTO ai_sessions (participant_id, room_id, sub_agent_id, claude_session_id, workdir, thread_id, status, claude_profile) VALUES (?,?,?,?,?,?,'idle',?)
+     ON CONFLICT(participant_id, sub_agent_id, thread_id) WHERE sub_agent_id IS NOT NULL DO UPDATE SET claude_session_id=excluded.claude_session_id, room_id=excluded.room_id, workdir=excluded.workdir, claude_profile=excluded.claude_profile, status='idle', last_active_at=datetime('now')`
+  ).run(participantId, rp?.room_id ?? null, subAgentId, claudeSessionId, workdir || null, threadId || 0, claudeProfile);
 }
 
 // Message search shared by GET /api/search and the agent_search WS message.
@@ -1988,6 +1994,7 @@ const skills = createSkills({ db, blobsDir: SKILL_BLOBS_DIR, onChange: () => bro
 const skillsHttp = createSkillsHttp({ skills, json });
 const subAgents = createSubAgents({
   db, broadcast, getHarnessModels, saveAvatarFile, deleteAvatarFile, resolveThread, platformCheck: subAgentPlatformCheck,
+  profileCheck: (parentActorId, harness, name) => claudeProfileChoiceError(parentActorId, harness, name),
   onDeleted: (id) => { mcpGateway.forgetSubAgent(id); connectionGrants.dropSubAgent(id); },
   isAgentOnline: (actorId) => agentClients.get(actorId)?.readyState === 1,
   runSubAgent: (roomId, ai, task, threadId) => {
@@ -2860,14 +2867,14 @@ const server = http.createServer(async (req, res) => {
     if (participantIds.length) {
       // Notify agents to delete session files before removing from DB
       const sessions = db.prepare(`
-        SELECT s.claude_session_id, s.workdir, rp.actor_id
+        SELECT s.claude_session_id, s.workdir, s.claude_profile, rp.actor_id
         FROM ai_sessions s JOIN room_participants rp ON rp.id=s.participant_id
         WHERE rp.room_id=? AND s.claude_session_id IS NOT NULL AND s.workdir IS NOT NULL
       `).all(roomId);
       for (const sess of sessions) {
         const agentWs = agentClients.get(sess.actor_id);
         if (agentWs && agentWs.readyState === 1) {
-          agentWs.send(JSON.stringify({ type: 'cleanup_session', claude_session_id: sess.claude_session_id, workdir: sess.workdir }));
+          agentWs.send(JSON.stringify({ type: 'cleanup_session', claude_session_id: sess.claude_session_id, workdir: sess.workdir, claude_profile: sess.claude_profile }));
         }
       }
     }
@@ -3513,6 +3520,13 @@ const server = http.createServer(async (req, res) => {
     }
     if (machineId && !harnessAccounts.knows(machineId)) return json(res, { error: 'machine not found' }, 404);
     return json(res, await harnessAccounts.refresh(machineId));
+  }
+
+  // ── Claude profiles, sign-in and sign-out per (machine, profile) (task #59). Owner session only, not in
+  // lib/agent-scope.js: an agent must not add logins, read sign-in links or sign anyone out.
+  if (url.pathname === '/api/claude-profiles' || url.pathname === '/api/claude-login' || url.pathname.startsWith('/api/claude-login/') || url.pathname === '/api/claude-logout') {
+    if (!req._authUser) return json(res, { error: 'unauthorized' }, req._scopedAgentId || verifyAgentRequest(req) ? 403 : 401);
+    return handleClaudeProfileRoutes(req, res, url);
   }
 
   if (req.method === 'GET' && url.pathname === '/api/usage/stats') {
@@ -4584,7 +4598,7 @@ const server = http.createServer(async (req, res) => {
   }
 
   if (req.method === 'GET' && url.pathname === '/api/actors') {
-    const rows = db.prepare('SELECT id, name, type, adapter, adapter_config, avatar_color, avatar_symbol, avatar_url, system_prompt, default_model, created_at FROM actors ORDER BY id').all();
+    const rows = db.prepare('SELECT id, name, type, adapter, adapter_config, avatar_color, avatar_symbol, avatar_url, system_prompt, default_model, claude_profile, created_at FROM actors ORDER BY id').all();
     const result = rows.map(r => {
       const out = { ...r, online: agentClients.has(r.id), client_version: agentVersions.get(r.id) || null, harnesses_available: agentHarnesses.get(r.id) || [], harness_status: publicHarnessStatus(r.id), supervisor: agentSupervisors.get(r.id) ?? null, restart_state: agentRestarts.get(r.id)?.state ?? null, ...envHealthFields(r.id) };
       if (r.type === 'ai') {
@@ -4593,6 +4607,8 @@ const server = http.createServer(async (req, res) => {
         const resolved = resolveAgentModel(r.id, h, null);
         out.effective_default_model = resolved.model;
         out.effective_default_source = resolved.source;
+        // Profile names of the agent's machine for the dropdowns; null = not known yet (older agent / no snapshot).
+        out.claude_profiles = machineProfileNames(r.id);
       }
       return out;
     });
@@ -4604,7 +4620,7 @@ const server = http.createServer(async (req, res) => {
     const id = parseInt(actorPatchMatch[1]);
     const body = parseJsonBody(await readBody(req));
     if (!body) { res.writeHead(400); return res.end(JSON.stringify({ error: 'Invalid JSON' })); }
-    const { name, avatar_url, lang, adapter, default_model } = body;
+    const { name, avatar_url, lang, adapter, default_model, claude_profile } = body;
     if (name !== undefined && !name?.trim()) { res.writeHead(400); return res.end('name required'); }
     // A human's name is mirrored to .env (HUMAN_NAME), which rejects line breaks; reject them here, before the DB transaction.
     if (name !== undefined && (typeof name !== 'string' || /[\r\n]/.test(name))) { res.writeHead(400); return res.end(JSON.stringify({ error: 'name must be a single line' })); }
@@ -4622,6 +4638,19 @@ const server = http.createServer(async (req, res) => {
       if (hStatus && hStatus.logged_in === false) return json(res, { error: `harness "${adapter}" is installed but not logged in — run "${adapter} login" on the agent machine` }, 400);
     }
     const finalHarness = adapter ?? actor?.adapter ?? 'claude';
+    // Claude profile: NULL (or "default") = the machine's default login; a name needs the claude harness and,
+    // when the machine reported its profiles, one of them. A later harness change keeps it, ignored.
+    let savedClaudeProfile;
+    if (claude_profile !== undefined) {
+      if (actor.type !== 'ai') return json(res, { error: 'claude_profile is only for AI agents' }, 400);
+      const n = normalizeStoredProfile(claude_profile, { allowDefault: false });
+      if (n.error) return json(res, { error: n.error }, 400);
+      if (n.value) {
+        const err = claudeProfileChoiceError(id, finalHarness, n.value);
+        if (err) return json(res, { error: err }, 400);
+      }
+      savedClaudeProfile = n.value;
+    }
     let savedDefaultModel;
     if (default_model !== undefined) {
       if (default_model === null) {
@@ -4700,6 +4729,7 @@ const server = http.createServer(async (req, res) => {
           db.prepare('UPDATE actors SET default_model=? WHERE id=?').run(savedDefaultModel, id);
         }
       }
+      if (claude_profile !== undefined) db.prepare('UPDATE actors SET claude_profile=? WHERE id=?').run(savedClaudeProfile, id);
     });
     runPatch();
     if (name !== undefined || avatar_url !== undefined) broadcastActorUpdated(id);
@@ -4715,6 +4745,7 @@ const server = http.createServer(async (req, res) => {
     if (defaultModelReset) result.default_model_reset = defaultModelReset;
     if (adapter !== undefined) result.adapter = adapter;
     if (default_model !== undefined) result.default_model = savedDefaultModel;
+    if (claude_profile !== undefined) result.claude_profile = savedClaudeProfile;
     const h = adapter ?? actor?.adapter ?? 'claude';
     result.harness_default_model = getHarnessDefaultModel(id, h);
     const resolved = resolveAgentModel(id, h, null);
@@ -6028,8 +6059,111 @@ const harnessAccounts = createHarnessAccounts({
   isOnline: (actorId) => agentClients.get(actorId)?.readyState === 1,
   hasFeature: (actorId, feature) => !!agentFeatures.get(actorId)?.has(feature),
   refreshWaitMs: parseInt(process.env.HARNESS_ACCOUNTS_WAIT_MS) || undefined,
+  usedBy: (machineId) => claudeProfileUsage(machineId),
 });
 harnessAccounts.start();
+
+// ── Claude profiles (task #59, lib/claude-profiles.js) ─────────────────────────────────────────────
+// The registry lives on the agent machine; the server knows the names from the machine's accounts
+// snapshot and asks an online agent of that machine to add / remove / sign in / sign out.
+const CLAUDE_PROFILES_FEATURE = 'claude_profiles';
+const agentHasFeature = (actorId, feature) => !!agentFeatures.get(actorId)?.has(feature);
+const agentOnline = (actorId) => agentClients.get(actorId)?.readyState === 1;
+function sendToAgentWs(actorId, data) {
+  const w = agentClients.get(actorId);
+  if (w?.readyState !== 1) return false;
+  w.send(JSON.stringify(data));
+  return true;
+}
+// → { machine_id, hostname } of an agent: what its live socket announced, else the last known mapping.
+function agentMachine(actorId) {
+  const live = harnessAccounts.machineOf(actorId);
+  if (live) return { machine_id: live.id, hostname: live.hostname };
+  const row = db.prepare('SELECT am.machine_id, s.hostname FROM agent_machines am LEFT JOIN harness_account_snapshots s ON s.machine_id=am.machine_id WHERE am.actor_id=?').get(actorId);
+  return row ? { machine_id: row.machine_id, hostname: row.hostname || null } : null;
+}
+// Profile names of the agent's machine, or null while unknown (no snapshot yet / older agent).
+function machineProfileNames(actorId) {
+  const m = agentMachine(actorId);
+  return m ? harnessAccounts.profileNames(m.machine_id) : null;
+}
+// A named profile choice → error text or null. Only the claude harness; must exist when the list is known.
+function claudeProfileChoiceError(actorId, harness, name) {
+  if (harness !== 'claude') return `claude_profile is only for the claude harness (this one runs on ${harness})`;
+  const names = machineProfileNames(actorId);
+  if (names && !names.includes(name)) return `Claude profile "${name}" does not exist on this agent's machine`;
+  return null;
+}
+// Agent and sub-agent rows of a machine with their effective Claude profile (claude harness only).
+function claudeProfileRuns(machineId) {
+  const agents = db.prepare(`SELECT a.id, a.name, a.adapter, a.claude_profile FROM agent_machines am JOIN actors a ON a.id=am.actor_id
+    WHERE am.machine_id=? AND a.type='ai' ORDER BY a.name COLLATE NOCASE, a.id`).all(machineId);
+  const out = [];
+  for (const a of agents) {
+    const agentHarness = a.adapter || 'claude';
+    if (agentHarness === 'claude') out.push({ actor_id: a.id, sub_agent_id: null, label: a.name, profile: effectiveClaudeProfile(a.claude_profile, null), stored: a.claude_profile });
+    for (const sa of db.prepare('SELECT id, label, harness, claude_profile FROM sub_agents WHERE parent_actor_id=? ORDER BY label').all(a.id)) {
+      if ((sa.harness || agentHarness) !== 'claude') continue;
+      out.push({ actor_id: a.id, sub_agent_id: sa.id, label: `${a.name}/${sa.label}`, profile: effectiveClaudeProfile(a.claude_profile, sa), stored: sa.claude_profile });
+    }
+  }
+  return out;
+}
+// used_by per profile of a machine (Accounts & limits), the default profile included.
+function claudeProfileUsage(machineId) {
+  const used = {};
+  for (const r of claudeProfileRuns(machineId)) (used[r.profile] ||= []).push({ actor_id: r.actor_id, sub_agent_id: r.sub_agent_id, label: r.label });
+  return used;
+}
+// Rows that SELECT a named profile (stored value, not inherited): removing the profile is refused while any exist.
+function claudeProfileSelections(machineId, name) {
+  const sel = [];
+  const agents = db.prepare(`SELECT a.id, a.name, a.claude_profile FROM agent_machines am JOIN actors a ON a.id=am.actor_id WHERE am.machine_id=? AND a.type='ai'`).all(machineId);
+  for (const a of agents) {
+    if (a.claude_profile === name) sel.push({ actor_id: a.id, sub_agent_id: null, label: a.name });
+    for (const sa of db.prepare('SELECT id, label FROM sub_agents WHERE parent_actor_id=? AND claude_profile=?').all(a.id, name)) {
+      sel.push({ actor_id: a.id, sub_agent_id: sa.id, label: `${a.name}/${sa.label}` });
+    }
+  }
+  return sel;
+}
+// The online agent of a machine that can manage its profiles, or null.
+function profileAgentOf(machineId) {
+  return db.prepare('SELECT actor_id FROM agent_machines WHERE machine_id=? ORDER BY seen_at DESC, actor_id').all(machineId)
+    .map(r => r.actor_id).find(id => agentOnline(id) && agentHasFeature(id, CLAUDE_PROFILES_FEATURE)) ?? null;
+}
+// result_meta.claude_auth of a run that is still not logged in: machine data from the agent's announcement.
+function claudeAuthMeta(actorId, profile) {
+  const m = agentMachine(actorId);
+  return { profile, machine_id: m?.machine_id ?? null, hostname: m?.hostname ?? null };
+}
+function claudeAuthText(a) {
+  return `Claude profile "${a.profile}" on ${a.hostname || 'the agent machine'} is not logged in. Sign in again to continue.`;
+}
+// Request → answer with one agent (profile add/remove, sign-out), matched by request id AND the actor asked.
+const AGENT_OP_TIMEOUT_MS = 30_000;
+const pendingAgentOps = new Map(); // request_id → { actorId, type, done }
+function agentOp(actorId, data, answerType, timeoutMs = AGENT_OP_TIMEOUT_MS) {
+  const requestId = crypto.randomBytes(8).toString('hex');
+  return new Promise((resolve) => {
+    const done = (r) => { clearTimeout(timer); pendingAgentOps.delete(requestId); resolve(r); };
+    const timer = setTimeout(() => done({ timeout: true }), timeoutMs);
+    pendingAgentOps.set(requestId, { actorId, type: answerType, done });
+    if (!sendToAgentWs(actorId, { ...data, request_id: requestId })) done({ offline: true });
+  });
+}
+function settleAgentOp(actorId, msg) {
+  const p = typeof msg.request_id === 'string' ? pendingAgentOps.get(msg.request_id) : null;
+  if (!p || p.actorId !== actorId || p.type !== msg.type) return;
+  p.done({ msg });
+}
+// One sign-in per (machine, profile), in memory (lib/claude-logins.js). After a sign-in the machine's
+// accounts are re-read so the card shows the new login.
+const claudeLogins = createClaudeLogins({
+  sendToAgent: sendToAgentWs, broadcastGlobal, hasFeature: agentHasFeature,
+  onSignedIn: (login) => { harnessAccounts.request(login.machine_id, 0); },
+  onFinished: (login) => { if (login.room_id) reauthBubble(login.room_id, claudeLoginOutcome(login)); },
+});
 const agentSupervisors = new Map(); // actor_id → 'pm2' | null (who restarts the agent after process.exit)
 const agentBootIds = new Map();     // actor_id → per-process id, tells a real restart from a reconnect
 // actor_id → { state: 'requested'|'restarting', boot_id, requested_at }. Survives the disconnect
@@ -6395,10 +6529,6 @@ function resolveCompactSubAgent(agentActorId, rawSubAgentId) {
   const subAgent = db.prepare('SELECT id, label FROM sub_agents WHERE id=? AND parent_actor_id=?').get(rawSubAgentId, agentActorId);
   return subAgent ? { subAgent } : null;
 }
-let reauthProcess = null;  // true when remote reauth is in progress
-let reauthRoomId = null;   // room that triggered /reauth
-let reauthAgentActorId = null; // actor_id of the agent handling reauth
-let reauthTimer = null;    // timeout handle for reauth
 function setRecentCompact(compactKey) {
   clearTimeout(recentCompactTimers.get(compactKey));
   recentCompacts.set(compactKey, Date.now());
@@ -6599,22 +6729,11 @@ wss.on('connection', (ws, req) => {
     }
 
     if (msg.type === 'send_message') {
-      // /reauth: human-only command that spawns claude auth login and captures the OAuth URL
-      if (msg.content?.trim() === '/reauth' && !agentActorId) {
-        handleReauth(msg.room_id);
-        return;
-      }
-      // REAUTH:<code>: user pastes the OAuth code returned by the browser after authorizing
-      if (reauthProcess && !agentActorId && msg.content?.startsWith('REAUTH:')) {
-        if (reauthRoomId !== msg.room_id) return;
-        const code = msg.content.slice('REAUTH:'.length).trim();
-        const aw = agentClients.get(reauthAgentActorId);
-        if (code && aw?.readyState === 1) aw.send(JSON.stringify({ type: 'reauth_code', code }));
-        return;
-      }
-      // /logout: human-only, runs claude auth logout for the agent in this room
-      if (msg.content?.trim() === '/logout' && !agentActorId) {
-        handleLogout(msg.room_id);
+      // /reauth [@Label], /logout [@Label]: human-only, sign the Claude login of this room's agent / sub-agent
+      // in again or out, on its own machine and profile (handleClaudeRoomCommand).
+      const claudeCmd = !agentActorId && typeof msg.content === 'string' ? msg.content.trim().match(/^\/(reauth|logout)(?:\s+@([A-Za-z][\w-]{0,63}))?$/) : null;
+      if (claudeCmd) {
+        await handleClaudeRoomCommand(msg.room_id, claudeCmd[1], claudeCmd[2] || null);
         return;
       }
       const wsEventId = typeof msg.event_id === 'string' && msg.event_id.length <= 128 ? msg.event_id : null;
@@ -6656,7 +6775,7 @@ wss.on('connection', (ws, req) => {
       if (aiParts.length) {
         const ph = aiParts.map(() => '?').join(',');
         const allSessions = db.prepare(
-          `SELECT participant_id, claude_session_id FROM ai_sessions WHERE participant_id IN (${ph}) AND room_id=? AND thread_id=? AND sub_agent_id IS NULL ORDER BY last_active_at DESC`
+          `SELECT participant_id, claude_session_id, claude_profile FROM ai_sessions WHERE participant_id IN (${ph}) AND room_id=? AND thread_id=? AND sub_agent_id IS NULL ORDER BY last_active_at DESC`
         ).all(...aiParts.map(a => a.participant_id), roomId, compactThreadId || 0);
         for (const s of allSessions) {
           if (!sessionMap.has(s.participant_id)) sessionMap.set(s.participant_id, s);
@@ -6675,7 +6794,7 @@ wss.on('connection', (ws, req) => {
           continue;
         }
         const workdir = resolveParticipantWorkdir(ai.participant_id);
-        targets.push({ actor_id: ai.actor_id, participant_id: ai.participant_id, name: ai.name, workdir, claude_session_id: sessionRow.claude_session_id });
+        targets.push({ actor_id: ai.actor_id, participant_id: ai.participant_id, name: ai.name, workdir, claude_session_id: sessionRow.claude_session_id, claude_profile: sessionRow.claude_profile });
       }
       if (!targets.length) {
         ws.send(JSON.stringify({ type: 'compact_error', room_id: roomId, error: 'No active AI sessions to compact' }));
@@ -6696,7 +6815,7 @@ wss.on('connection', (ws, req) => {
       for (const t of targets) {
         const agentWs = agentClients.get(t.actor_id);
         if (!agentWs || agentWs.readyState !== 1) continue;
-        agentWs.send(JSON.stringify({ type: 'compact_trigger', room_id: roomId, thread_id: compactThreadId, workdir: t.workdir, claude_session_id: t.claude_session_id }));
+        agentWs.send(JSON.stringify({ type: 'compact_trigger', room_id: roomId, thread_id: compactThreadId, workdir: t.workdir, claude_session_id: t.claude_session_id, claude_profile: t.claude_profile }));
       }
     }
 
@@ -7313,9 +7432,15 @@ wss.on('connection', (ws, req) => {
       const agentContent = stripWaReplyMarkers(rawContent) || rawContent;
       // Phase 4: whitelist result_meta from the agent to a fixed shape before
       // persisting — never store arbitrary agent-supplied JSON on the row.
-      const agentResultMeta = sanitizeResultMeta(msg.result_meta);
+      let agentResultMeta = sanitizeResultMeta(msg.result_meta);
       // R13: explicit failure exit_reason wins over presence of output content.
       const parsedMeta = agentResultMeta ? JSON.parse(agentResultMeta) : null;
+      let completedContent = agentContent;
+      if (parsedMeta?.claude_auth) {
+        parsedMeta.claude_auth = claudeAuthMeta(agentActorId, parsedMeta.claude_auth.profile);
+        agentResultMeta = JSON.stringify(parsedMeta);
+        completedContent = claudeAuthText(parsedMeta.claude_auth);
+      }
       const finalState = FAILURE_EXIT_REASONS.has(parsedMeta?.exit_reason) ? 'error' : 'complete';
       // timing is server-authored (sanitizeResultMeta drops any agent-supplied copy).
       const resultMetaJson = withTiming(agentResultMeta, finalizeRunTiming(msg.message_id, {
@@ -7325,9 +7450,9 @@ wss.on('connection', (ws, req) => {
         `UPDATE messages SET content=?, file_url=?, file_name=?, attachments=?, ai_model=?, result_meta=?, state=?, completed_at=datetime('now')
          WHERE id=? AND ${OWNED_BY_ACTOR_SQL} AND ${RUN_FINISHABLE_SQL}
          RETURNING participant_id, sub_agent_id, parent_message_id, thread_id, model_source, wake_parent, reply_to`
-      ).get(agentContent, msg.file_url || null, msg.file_name || null, attachJson, msg.ai_model || null, resultMetaJson, finalState, msg.message_id, agentActorId);
+      ).get(completedContent, msg.file_url || null, msg.file_name || null, attachJson, msg.ai_model || null, resultMetaJson, finalState, msg.message_id, agentActorId);
       if (!doneRow) return;
-      const completePayload = { type: 'message_complete', message_id: msg.message_id, content: agentContent, ai_model: msg.ai_model || null, model_source: doneRow.model_source || null, state: finalState, thread_id: doneRow.thread_id ?? null };
+      const completePayload = { type: 'message_complete', message_id: msg.message_id, content: completedContent, ai_model: msg.ai_model || null, model_source: doneRow.model_source || null, state: finalState, thread_id: doneRow.thread_id ?? null };
       if (resultMetaJson) completePayload.result_meta = resultMetaJson;
       if (msg.attachments?.length) { completePayload.attachments = msg.attachments; }
       else if (msg.file_url) { completePayload.file_url = msg.file_url; completePayload.file_name = msg.file_name; }
@@ -7336,16 +7461,19 @@ wss.on('connection', (ws, req) => {
       broadcast(roomId, completePayload);
       broadcastGlobal({ type: 'room_activity', room_id: roomId });
       if (finalState === 'error') {
-        maybeBroadcastError({ threadId: doneRow.thread_id, subAgentId: doneRow.sub_agent_id, messageId: msg.message_id, content: agentContent, roomId });
+        maybeBroadcastError({ threadId: doneRow.thread_id, subAgentId: doneRow.sub_agent_id, messageId: msg.message_id, content: completedContent, roomId });
       } else {
         clearErrorBroadcast(msg.message_id, roomId);
       }
       if (msg.claude_session_id) {
+        // The profile the agent says it ran with (it may differ from today's setting when that changed
+        // mid-run); missing (older agent) or invalid = default.
+        const ranProfile = isClaudeProfileName(msg.claude_profile) ? msg.claude_profile : DEFAULT_CLAUDE_PROFILE;
         try {
           if (doneRow.sub_agent_id) {
-            saveSubAgentThreadSession(doneRow.participant_id, doneRow.sub_agent_id, msg.claude_session_id, resolveParticipantWorkdir(doneRow.participant_id), doneRow.thread_id);
+            saveSubAgentThreadSession(doneRow.participant_id, doneRow.sub_agent_id, msg.claude_session_id, resolveParticipantWorkdir(doneRow.participant_id), doneRow.thread_id, ranProfile);
           } else {
-            saveThreadSession(doneRow.participant_id, msg.claude_session_id, resolveParticipantWorkdir(doneRow.participant_id), doneRow.thread_id);
+            saveThreadSession(doneRow.participant_id, msg.claude_session_id, resolveParticipantWorkdir(doneRow.participant_id), doneRow.thread_id, ranProfile);
           }
         } catch (e) { console.error('[agent] saveSession error:', e.message); }
       }
@@ -7511,35 +7639,41 @@ wss.on('connection', (ws, req) => {
       pendingFileOps.delete(msg.request_id);
     }
 
+    // Claude sign-in per profile (lib/claude-logins.js): only the agent that was asked is heard.
     if (msg.type === 'reauth_url' && agentActorId) {
-      if (reauthRoomId) {
-        const url = msg.url || '';
-        const bubbleContent = `Please authenticate by clicking this link: [Authenticate with Claude](${url})\n\nThen paste the code here as: \`REAUTH:<code>\``;
-        reauthLinkBubble(reauthRoomId, bubbleContent);
+      const login = claudeLogins.onUrl(agentActorId, msg);
+      if (login?.room_id) {
+        const several = claudeLogins.waitingInRoom(login.room_id).length > 1;
+        reauthLinkBubble(login.room_id, `Sign in to Claude profile "${login.profile}" on ${login.hostname || 'the agent machine'}: [Authenticate with Claude](${login.url})\n\nThen paste the code here as: \`REAUTH:${several ? login.profile + ':' : ''}<code>\``);
       }
       return;
     }
 
     if (msg.type === 'reauth_complete' && agentActorId) {
-      clearTimeout(reauthTimer);
-      const rid = reauthRoomId;
-      reauthProcess = null; reauthRoomId = null; reauthAgentActorId = null; reauthTimer = null;
-      if (rid) {
-        if (msg.success) reauthBubble(rid, 'Re-authenticated successfully');
-        else reauthBubble(rid, `Re-auth failed (exit ${msg.code ?? '?'}) — try /reauth again`);
-      }
+      claudeLogins.onComplete(agentActorId, msg);
+      return;
+    }
+
+    if ((msg.type === 'logout_complete' || msg.type === 'claude_profile_result') && agentActorId) {
+      settleAgentOp(agentActorId, msg);
       return;
     }
 
     // ── Agent stream reset (OAuth expired auto-retry — discard streamed tokens and clear stale session)
+    // Only the run's own session row is dropped (its sub-agent / thread), never the participant's other
+    // sessions in the room; an auth reset (keep_session) keeps even that one, the agent resumes it.
     if (msg.type === 'agent_stream_reset' && agentActorId) {
-      const mRow = db.prepare('SELECT participant_id, room_id FROM messages WHERE id=?').get(msg.message_id);
-      const pid = mRow?.participant_id;
-      const rid = mRow?.room_id || msg.room_id;
-      console.log(`[server] stream reset for msg=${msg.message_id} room=${rid} participant=${pid} (OAuth expired, agent retrying)`);
+      const run = db.prepare(FINISHABLE_RUN_SQL).get(msg.message_id, agentActorId);
+      if (!run) return;
+      const mRow = db.prepare('SELECT participant_id, room_id, sub_agent_id, thread_id FROM messages WHERE id=?').get(msg.message_id);
+      const keep = msg.keep_session === true;
+      console.log(`[server] stream reset for msg=${msg.message_id} room=${mRow.room_id} participant=${mRow.participant_id}${keep ? ' (auth retry, session kept)' : ''}`);
       db.prepare("UPDATE messages SET content='', state='streaming' WHERE id=?").run(msg.message_id);
-      if (pid) db.prepare('DELETE FROM ai_sessions WHERE participant_id=? AND room_id=?').run(pid, rid);
-      broadcast(rid, { type: 'message_stream_reset', message_id: msg.message_id });
+      if (!keep) {
+        db.prepare('DELETE FROM ai_sessions WHERE participant_id=? AND room_id=? AND sub_agent_id IS ? AND thread_id=?')
+          .run(mRow.participant_id, mRow.room_id, mRow.sub_agent_id ?? null, mRow.thread_id || 0);
+      }
+      broadcast(mRow.room_id, { type: 'message_stream_reset', message_id: msg.message_id });
     }
 
     // ── Agent error
@@ -8110,6 +8244,8 @@ wss.on('connection', (ws, req) => {
         }
       }
       harnessAccounts.agentDisconnected(agentActorId);
+      claudeLogins.agentDisconnected(agentActorId);
+      for (const p of pendingAgentOps.values()) if (p.actorId === agentActorId) p.done({ offline: true });
       const cleaned = db.prepare(
         `UPDATE messages SET state='error', result_meta=?, completed_at=datetime('now'), content=CASE WHEN content='' THEN '(interrupted — agent disconnected)' ELSE content END WHERE ${RUN_IN_FLIGHT_SQL} AND participant_id IN (SELECT rp.id FROM room_participants rp WHERE rp.actor_id=?) RETURNING id, room_id, participant_id, thread_id, sub_agent_id, sub_agent_label, content`
       ).all(INTERRUPTED_RESULT_META, agentActorId);
@@ -8445,6 +8581,12 @@ async function triggerAgentsSequential(roomId, agents, content, replyTo, attachm
 }
 
 async function handleHumanMessage(roomId, content, attachments, replyTo, senderWs, eventId, threadId, automation) {
+  // REAUTH:<code> from the owner is a sign-in code, never a chat message: it is routed to the waiting
+  // sign-in of this room and dropped, also when none is waiting (it must never reach the DB).
+  if (!automation && typeof content === 'string' && content.trimStart().startsWith('REAUTH:')) {
+    routeReauthCode(roomId, content.trimStart().slice('REAUTH:'.length));
+    return;
+  }
   // Get Ahmad's participant ID
   const parts = db.prepare(
     "SELECT rp.id FROM room_participants rp JOIN actors a ON a.id=rp.actor_id WHERE rp.room_id=? AND a.type='human' LIMIT 1"
@@ -8960,6 +9102,10 @@ async function triggerAiResponse(roomId, ai, prompt, replyTo, attachments = [], 
   const roomRow2 = db.prepare('SELECT model, model_config, model_tiers FROM rooms WHERE id=?').get(roomId);
   const roomModel = roomRow2?.model || null;
   const effectiveHarness = subAgent?.harness || ai.adapter || 'claude';
+  // Claude profile (task #59): sub-agent → parent agent → default; only for the claude harness.
+  const claudeProfile = effectiveHarness === 'claude'
+    ? effectiveClaudeProfile(db.prepare('SELECT claude_profile FROM actors WHERE id=?').get(ai.actor_id)?.claude_profile, subAgent)
+    : null;
 
   let modelBaseUrl, modelApiKeys, modelToolsSupported, runPlatform;
   // Base URL / keys / tools support of the platform a run's model comes from: the room's (model_config) or
@@ -8984,6 +9130,13 @@ async function triggerAiResponse(roomId, ai, prompt, replyTo, attachments = [], 
     db.prepare("UPDATE messages SET content=?, state='complete', completed_at=datetime('now') WHERE id=?").run(errContent, msgId);
     broadcast(roomId, { type: 'message_complete', message_id: msgId, content: errContent });
   };
+  // An agent that does not know Claude profiles would run a named one on the default login: refused.
+  if (claudeProfile && claudeProfile !== DEFAULT_CLAUDE_PROFILE && agentWs?.readyState === 1 && !agentFeatures.get(ai.actor_id)?.has('claude_profiles')) {
+    const text = `Claude profile "${claudeProfile}" needs a newer Stoa client on ${displayName}'s machine. Let the agent update, then try again.`;
+    db.prepare("UPDATE messages SET content=?, state='error', result_meta=?, completed_at=datetime('now') WHERE id=?").run(text, JSON.stringify({ exit_reason: 'error' }), msgId);
+    broadcast(roomId, roomMessages.runError(msgId));
+    return;
+  }
 
   let effectiveModel, modelSource, modelChain;
   // A sub-agent pinned to a platform model runs on that platform whatever the room uses, with no tier fallback.
@@ -9265,9 +9418,15 @@ async function triggerAiResponse(roomId, ai, prompt, replyTo, attachments = [], 
     // ── Route to connected agent client
     // A recovery (lib/session-recovery.js) resumes the journal's session when the server has none yet:
     // a first turn cut off before its agent_complete stored the session id.
-    const sessionId = (subAgent
+    // A session created under another Claude profile is not resumed (that login has no such session):
+    // the run starts fresh with the normal history context. The row stays; agent_complete overwrites it.
+    const sessionRow = subAgent
       ? getSubAgentThreadSession(ai.participant_id, subAgent.id, threadId)
-      : getThreadSession(ai.participant_id, threadId)) || ai.recovery?.resume_session_id || null;
+      : getThreadSession(ai.participant_id, threadId);
+    const sessionProfile = claudeProfile || DEFAULT_CLAUDE_PROFILE;
+    const sessionId = sessionRow
+      ? (sessionRow.claude_profile === sessionProfile ? sessionRow.claude_session_id : null)
+      : ai.recovery?.resume_session_id || null;
     const agentRunTimeoutMs = parseInt(process.env.AGENT_RUN_TIMEOUT_MS || String(15 * 60 * 1000));
     await new Promise((resolve, reject) => {
       const timeout = createRunTimeout(agentRunTimeoutMs, () => {
@@ -9311,6 +9470,7 @@ async function triggerAiResponse(roomId, ai, prompt, replyTo, attachments = [], 
         participant_id: ai.participant_id,
         claude_session_id: sessionId,
         harness: effectiveHarness,
+        claude_profile: claudeProfile || undefined,
         sub_agent: subAgent ? { id: subAgent.id, label: subAgent.label, tier: subAgent.tier } : undefined,
         prompt: fullPrompt,
         attachments: fullAttachments.length ? fullAttachments : undefined,
@@ -9360,6 +9520,142 @@ async function triggerAiResponse(roomId, ai, prompt, replyTo, attachments = [], 
 }
 
 
+// /api/claude-profiles, /api/claude-login[/:id[/code]], /api/claude-logout. The caller checked the owner session.
+async function handleClaudeProfileRoutes(req, res, url) {
+  const readJson = async () => {
+    let raw;
+    try { raw = await readBody(req, 8192); } catch { json(res, { error: 'request body too large' }, 413); return { sent: true }; }
+    const body = raw.trim() ? parseJsonBody(raw) : {};
+    if (!body || typeof body !== 'object' || Array.isArray(body)) { json(res, { error: 'invalid JSON body' }, 400); return { sent: true }; }
+    return { body };
+  };
+  // machine_id + profile of a body → { machineId, profile, actorId, hostname } or a sent error response.
+  const target = (body, profileKey, { allowDefault }) => {
+    const machineId = body.machine_id;
+    if (typeof machineId !== 'string' || !MACHINE_ID_RE.test(machineId)) { json(res, { error: 'machine_id must be 16 lowercase hex characters' }, 400); return { sent: true }; }
+    const profile = body[profileKey];
+    if (!(allowDefault && profile === DEFAULT_CLAUDE_PROFILE) && !isClaudeProfileName(profile)) {
+      json(res, { error: `${profileKey} must match ^[a-z0-9][a-z0-9_-]{0,31}$${allowDefault ? ' or be "default"' : ' (not "default")'}` }, 400); return { sent: true };
+    }
+    if (!harnessAccounts.knows(machineId)) { json(res, { error: 'machine not found' }, 404); return { sent: true }; }
+    return { machineId, profile };
+  };
+
+  if (url.pathname === '/api/claude-profiles' && req.method === 'POST') {
+    const { body, sent } = await readJson();
+    if (sent) return;
+    const t = target(body, 'name', { allowDefault: false });
+    if (t.sent) return;
+    if (body.config_dir !== undefined && body.config_dir !== null && (typeof body.config_dir !== 'string' || body.config_dir.length > 1024)) {
+      return json(res, { error: 'config_dir must be a string (max 1024 characters) or null' }, 400);
+    }
+    const actorId = profileAgentOf(t.machineId);
+    if (actorId === null) return json(res, { error: 'no online agent on this machine with Claude profiles support (offline or too old)' }, 409);
+    const r = await agentOp(actorId, { type: 'claude_profile_add', name: t.profile, config_dir: body.config_dir || undefined }, 'claude_profile_result');
+    if (r.offline) return json(res, { error: 'agent is offline' }, 409);
+    if (r.timeout) return json(res, { error: 'agent did not answer in time' }, 504);
+    if (!r.msg.ok) {
+      const status = [400, 404, 409].includes(r.msg.status) ? (r.msg.status === 404 ? 400 : r.msg.status) : 502;
+      return json(res, { error: typeof r.msg.error === 'string' ? r.msg.error.slice(0, 300) : 'profile could not be added' }, status);
+    }
+    harnessAccounts.request(t.machineId, 0);
+    const cd = typeof r.msg.profile?.config_dir === 'string' ? r.msg.profile.config_dir.slice(0, 1024) : null;
+    return json(res, { name: t.profile, config_dir: cd }, 201);
+  }
+
+  if (url.pathname === '/api/claude-profiles' && req.method === 'DELETE') {
+    const { body, sent } = await readJson();
+    if (sent) return;
+    const t = target(body, 'name', { allowDefault: false });
+    if (t.sent) return;
+    const usedBy = claudeProfileSelections(t.machineId, t.profile);
+    if (usedBy.length) return json(res, { error: `Claude profile "${t.profile}" is still selected`, used_by: usedBy }, 409);
+    const actorId = profileAgentOf(t.machineId);
+    if (actorId === null) return json(res, { error: 'no online agent on this machine with Claude profiles support (offline or too old)' }, 409);
+    const r = await agentOp(actorId, { type: 'claude_profile_remove', name: t.profile }, 'claude_profile_result');
+    if (r.offline) return json(res, { error: 'agent is offline' }, 409);
+    if (r.timeout) return json(res, { error: 'agent did not answer in time' }, 504);
+    if (!r.msg.ok) return json(res, { error: typeof r.msg.error === 'string' ? r.msg.error.slice(0, 300) : 'profile could not be removed' }, r.msg.status === 404 ? 404 : 409);
+    harnessAccounts.request(t.machineId, 0);
+    return json(res, { ok: true });
+  }
+
+  // room_id of the body: the room that hears the result. → id, null when absent, undefined when invalid.
+  const optionalRoom = (body) => {
+    if (body.room_id === undefined || body.room_id === null) return null;
+    return Number.isInteger(body.room_id) && body.room_id > 0 && db.prepare('SELECT 1 FROM rooms WHERE id=?').get(body.room_id) ? body.room_id : undefined;
+  };
+
+  if (url.pathname === '/api/claude-login' && req.method === 'GET') return json(res, { logins: claudeLogins.list() });
+
+  if (url.pathname === '/api/claude-login' && req.method === 'POST') {
+    const { body, sent } = await readJson();
+    if (sent) return;
+    const t = target(body, 'profile', { allowDefault: true });
+    if (t.sent) return;
+    const roomId = optionalRoom(body);
+    if (roomId === undefined) return json(res, { error: 'room not found' }, 404);
+    const r = startClaudeLogin(t.machineId, t.profile, roomId);
+    if (r.error) return json(res, { error: r.error }, r.status);
+    if (r.status === 201 && roomId) reauthBubble(roomId, claudeLoginStarted(r.login));
+    return json(res, r.login, r.status);
+  }
+
+  const codeMatch = url.pathname.match(/^\/api\/claude-login\/([0-9a-f]{24})\/code$/);
+  if (codeMatch && req.method === 'POST') {
+    const { body, sent } = await readJson();
+    if (sent) return;
+    if (!validClaudeLoginCode(body.code)) return json(res, { error: 'code must be a single line of at most 512 characters' }, 400);
+    const r = claudeLogins.submitCode(codeMatch[1], body.code);
+    return r.status === 202 ? json(res, { ok: true }, 202) : json(res, { error: r.error }, r.status);
+  }
+
+  const loginMatch = url.pathname.match(/^\/api\/claude-login\/([0-9a-f]{24})$/);
+  if (loginMatch && req.method === 'DELETE') {
+    const r = claudeLogins.cancel(loginMatch[1]);
+    return r.error ? json(res, { error: r.error }, r.status) : json(res, r.login);
+  }
+
+  if (url.pathname === '/api/claude-logout' && req.method === 'POST') {
+    const { body, sent } = await readJson();
+    if (sent) return;
+    const t = target(body, 'profile', { allowDefault: true });
+    if (t.sent) return;
+    const roomId = optionalRoom(body);
+    if (roomId === undefined) return json(res, { error: 'room not found' }, 404);
+    const r = await claudeLogout(t.machineId, t.profile);
+    if (roomId) reauthBubble(roomId, claudeLogoutOutcome(t.profile, db.prepare('SELECT hostname FROM harness_account_snapshots WHERE machine_id=?').get(t.machineId)?.hostname, r));
+    return r.ok ? json(res, { ok: true }) : json(res, { error: r.error }, r.status);
+  }
+
+  return json(res, { error: 'not found' }, 404);
+}
+
+// Starts (or returns the running) sign-in of a (machine, profile). → { status, login } or { status, error }.
+function startClaudeLogin(machineId, profile, roomId = null) {
+  const running = claudeLogins.activeFor(machineId, profile);
+  if (running) return { status: 200, login: running };
+  const onMachine = db.prepare('SELECT actor_id FROM agent_machines WHERE machine_id=? ORDER BY seen_at DESC, actor_id').all(machineId).map(r => r.actor_id).filter(agentOnline);
+  const actorId = onMachine.find(id => agentHasFeature(id, CLAUDE_PROFILES_FEATURE)) ?? (profile === DEFAULT_CLAUDE_PROFILE ? onMachine[0] : undefined);
+  if (actorId === undefined) {
+    return { status: 409, error: onMachine.length ? 'the agent on this machine is too old for Claude profiles: let it update first' : 'no online agent on this machine' };
+  }
+  const hostname = db.prepare('SELECT hostname FROM harness_account_snapshots WHERE machine_id=?').get(machineId)?.hostname || agentMachine(actorId)?.hostname || null;
+  return claudeLogins.start({ actorId, machineId, hostname, profile, roomId });
+}
+
+// claude auth logout on the agent machine (never on the server's). → { ok } or { status, error }.
+async function claudeLogout(machineId, profile) {
+  const actorId = profileAgentOf(machineId);
+  if (actorId === null) return { status: 409, error: 'no online agent on this machine that can sign out (offline or too old)' };
+  const r = await agentOp(actorId, { type: 'logout_request', profile }, 'logout_complete');
+  if (r.offline) return { status: 409, error: 'agent is offline' };
+  if (r.timeout) return { status: 502, error: 'agent did not answer in time' };
+  if (r.msg.success !== true) return { status: 502, error: (typeof r.msg.error === 'string' ? r.msg.error.replace(/[\u0000-\u001f]/g, ' ').slice(0, 200) : '') || 'sign-out failed' };
+  harnessAccounts.request(machineId, 0);
+  return { ok: true };
+}
+
 async function handleInviteSuggest(roomId, byParticipantId, suggestedActorId, reason) {
   const result = db.prepare(
     'INSERT INTO invite_suggestions (room_id, suggested_by_participant_id, suggested_actor_id, reason) VALUES (?,?,?,?)'
@@ -9376,29 +9672,6 @@ async function handleInviteSuggest(roomId, byParticipantId, suggestedActorId, re
 // ─── Utilities ────────────────────────────────────────────────────────────────
 
 // enrichAutomation, enrichAutomationList → lib/automation-identity.js
-
-function handleLogout(roomId) {
-  // Same single-agent guard as /reauth — credentials are machine-global.
-  const aiParticipants = db.prepare(
-    'SELECT COUNT(*) as count FROM room_participants rp JOIN actors a ON a.id=rp.actor_id WHERE rp.room_id=? AND a.type=\'ai\''
-  ).get(roomId);
-  if (aiParticipants.count !== 1) {
-    broadcast(roomId, { type: 'system_event', status: '/logout can only be used in a room with exactly one AI agent.' });
-    return;
-  }
-  const { spawn } = require('child_process');
-  const proc = spawn('claude', ['auth', 'logout'], { stdio: ['pipe', 'pipe', 'pipe'] });
-  proc.on('close', (code) => {
-    if (code === 0) {
-      reauthBubble(roomId, 'Logged out successfully');
-    } else {
-      reauthBubble(roomId, `Logout failed (exit ${code})`);
-    }
-  });
-  proc.on('error', (err) => {
-    reauthBubble(roomId, `Logout error: ${err.message}`);
-  });
-}
 
 function reauthBubble(roomId, label) {
   // Persistent system_event — '· reauth' suffix matches WHERE filter so message survives refresh.
@@ -9421,36 +9694,94 @@ function reauthLinkBubble(roomId, content) {
   broadcast(roomId, { type: 'message_new', message: { id: Number(result.lastInsertRowid), room_id: roomId, content, state: 'complete', created_at: new Date().toISOString() } });
 }
 
-function handleReauth(roomId) {
-  if (reauthProcess) {
-    broadcast(roomId, { type: 'system_event', status: 'Re-auth already in progress. Paste the code as REAUTH:<code> to complete it.' });
-    return;
-  }
-  // Find the single AI agent in the room — credentials live on the agent machine, not the server.
-  const aiParticipant = db.prepare(
-    "SELECT a.id as actor_id FROM room_participants rp JOIN actors a ON a.id=rp.actor_id WHERE rp.room_id=? AND a.type='ai' LIMIT 1"
-  ).get(roomId);
-  if (!aiParticipant) {
-    broadcast(roomId, { type: 'system_event', status: '/reauth can only be used in a room with an AI agent.' });
-    return;
-  }
-  const agentWs = agentClients.get(aiParticipant.actor_id);
-  if (!agentWs || agentWs.readyState !== 1) {
-    broadcast(roomId, { type: 'system_event', status: 'Agent is not connected — cannot initiate re-auth.' });
-    return;
-  }
-  reauthProcess = true;
-  reauthRoomId = roomId;
-  reauthAgentActorId = aiParticipant.actor_id;
-  reauthBubble(roomId, 'Re-authentication started');
-  agentWs.send(JSON.stringify({ type: 'reauth_request' }));
-  reauthTimer = setTimeout(() => {
-    if (reauthRoomId) {
-      const rid = reauthRoomId;
-      reauthProcess = null; reauthRoomId = null; reauthAgentActorId = null; reauthTimer = null;
-      reauthBubble(rid, 'Re-auth timed out — no response in 5 minutes');
+// Distinct Claude logins (machine, effective profile) of a room: its claude agents and enabled linked
+// sub-agents; `label` narrows to one agent name or sub-agent label. → [{ machine_id, hostname, profile, labels }]
+function roomClaudeTargets(roomId, label = null) {
+  const lc = label ? label.toLowerCase() : null;
+  const agents = db.prepare(`SELECT a.id, a.name, a.adapter, a.claude_profile FROM room_participants rp JOIN actors a ON a.id=rp.actor_id
+    WHERE rp.room_id=? AND a.type='ai' ORDER BY a.name COLLATE NOCASE, a.id`).all(roomId);
+  const subs = db.prepare(`SELECT sa.id, sa.label, sa.harness, sa.claude_profile, sa.parent_actor_id FROM room_sub_agents rsa
+    JOIN sub_agents sa ON sa.id=rsa.sub_agent_id WHERE rsa.room_id=? AND sa.enabled=1 ORDER BY sa.label`).all(roomId);
+  const runs = [];
+  for (const a of agents) {
+    const harness = a.adapter || 'claude';
+    if (harness === 'claude' && (!lc || a.name.toLowerCase() === lc)) runs.push({ actorId: a.id, label: a.name, profile: effectiveClaudeProfile(a.claude_profile, null) });
+    for (const sa of subs.filter(x => x.parent_actor_id === a.id)) {
+      if ((sa.harness || harness) !== 'claude' || (lc && sa.label.toLowerCase() !== lc)) continue;
+      runs.push({ actorId: a.id, label: sa.label, profile: effectiveClaudeProfile(a.claude_profile, sa) });
     }
-  }, 5 * 60 * 1000);
+  }
+  const targets = new Map();
+  for (const r of runs) {
+    const m = agentMachine(r.actorId);
+    if (!m) continue;
+    const key = `${m.machine_id}\u0000${r.profile}`;
+    if (!targets.has(key)) targets.set(key, { machine_id: m.machine_id, hostname: m.hostname, profile: r.profile, labels: [] });
+    targets.get(key).labels.push(r.label);
+  }
+  return [...targets.values()];
+}
+
+function claudeLogoutOutcome(profile, hostname, r) {
+  return `Claude profile "${profile}" on ${hostname || 'the agent machine'}: ${r.ok ? 'signed out' : `sign-out failed (${r.error})`}`;
+}
+
+function claudeLoginStarted(login) {
+  return `Claude profile "${login.profile}" on ${login.hostname || 'the agent machine'}: sign-in started`;
+}
+
+function claudeLoginOutcome(login) {
+  const where = `Claude profile "${login.profile}" on ${login.hostname || 'the agent machine'}`;
+  if (login.state === 'done') return `${where}: signed in`;
+  if (login.state === 'cancelled') return `${where}: sign-in cancelled`;
+  if (login.state === 'timeout') return `${where}: sign-in timed out — try /reauth again`;
+  return `${where}: sign-in failed${login.error ? ` (${login.error})` : ''} — try /reauth again`;
+}
+
+// /reauth or /logout typed in a room. One target → run it; several → ask the UI which one
+// (claude_login_choose), start nothing.
+async function handleClaudeRoomCommand(roomId, action, label) {
+  const targets = roomClaudeTargets(roomId, label);
+  if (!targets.length) {
+    broadcast(roomId, { type: 'system_event', status: label ? `/${action}: no Claude agent or sub-agent named @${label} in this room.` : `/${action} needs a Claude agent in this room.` });
+    return;
+  }
+  if (targets.length > 1) {
+    broadcast(roomId, { type: 'claude_login_choose', room_id: roomId, action, targets });
+    return;
+  }
+  const t = targets[0];
+  const where = `Claude profile "${t.profile}" on ${t.hostname || 'the agent machine'}`;
+  if (action === 'reauth') {
+    const r = startClaudeLogin(t.machine_id, t.profile, roomId);
+    if (r.error) { broadcast(roomId, { type: 'system_event', status: `/reauth: ${r.error}` }); return; }
+    if (r.status === 201) reauthBubble(roomId, claudeLoginStarted(r.login));
+    else broadcast(roomId, { type: 'system_event', status: `${where}: a sign-in is already running. Paste its code as REAUTH:<code>.` });
+    return;
+  }
+  const r = await claudeLogout(t.machine_id, t.profile);
+  reauthBubble(roomId, claudeLogoutOutcome(t.profile, t.hostname, r));
+}
+
+// REAUTH:<code> or REAUTH:<profile>:<code> → the sign-in of this room waiting for a code. The code is
+// passed to the agent and dropped; replies never repeat it.
+function routeReauthCode(roomId, rest) {
+  const waiting = claudeLogins.waitingInRoom(roomId);
+  const text = rest.trim();
+  let login = null;
+  let code = text;
+  const m = text.match(/^([a-z0-9][a-z0-9_-]{0,31}):([\s\S]+)$/);
+  const byProfile = m ? waiting.find(l => l.profile === m[1]) : null;
+  if (byProfile) { login = byProfile; code = m[2].trim(); }
+  else if (waiting.length === 1) login = waiting[0];
+  if (!login) {
+    broadcast(roomId, { type: 'system_event', status: waiting.length
+      ? `Several sign-ins are waiting (${waiting.map(l => l.profile).join(', ')}): send REAUTH:<profile>:<code>.`
+      : 'No sign-in is waiting for a code in this room. Start one with /reauth.' });
+    return;
+  }
+  const r = claudeLogins.submitCode(login.id, code);
+  if (r.status !== 202) broadcast(roomId, { type: 'system_event', status: `Sign-in code not accepted: ${r.error}` });
 }
 
 async function extractAndSendWaReplies(content, roomId) {

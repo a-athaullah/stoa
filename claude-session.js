@@ -19,6 +19,17 @@ function mcpConfigArgs(env) {
   return ['--mcp-config', JSON.stringify(config)];
 }
 
+// A null value in the session env removes the inherited variable (a Claude profile drops the agent's
+// own account variables, lib/claude-profiles.js profileEnv); an empty string would still count as set.
+function mergeEnv(base, overlay) {
+  const env = { ...base };
+  for (const [k, v] of Object.entries(overlay || {})) {
+    if (v === null || v === undefined) delete env[k];
+    else env[k] = v;
+  }
+  return env;
+}
+
 class ClaudeSession extends EventEmitter {
   constructor({ workDir = process.cwd(), flags = [], resumeId = null, env = null } = {}) {
     super();
@@ -62,7 +73,7 @@ class ClaudeSession extends EventEmitter {
       ...this.flags,
     ];
     const spawnOpts = { cwd: this.workDir, windowsHide: true };
-    if (this.env) spawnOpts.env = { ...process.env, ...this.env };
+    if (this.env) spawnOpts.env = mergeEnv(process.env, this.env);
     this.proc = spawn('claude', args, spawnOpts);
     this.proc.stdin.on('error', () => {});
     this.buffer = '';
@@ -344,4 +355,8 @@ class ClaudeSession extends EventEmitter {
   }
 }
 
-module.exports = { ClaudeSession, mcpConfigArgs };
+// stoa.js refuses a named Claude profile with a claude-session.js older than this (it would pass the
+// null "remove" markers to spawn as the string "null" and keep the inherited login variables).
+const ENV_UNSET_SUPPORTED = true;
+
+module.exports = { ClaudeSession, mcpConfigArgs, mergeEnv, ENV_UNSET_SUPPORTED };
