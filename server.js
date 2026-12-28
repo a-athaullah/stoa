@@ -6162,6 +6162,7 @@ function settleAgentOp(actorId, msg) {
 const claudeLogins = createClaudeLogins({
   sendToAgent: sendToAgentWs, broadcastGlobal, hasFeature: agentHasFeature,
   onSignedIn: (login) => { harnessAccounts.request(login.machine_id, 0); },
+  onFinished: (login) => { if (login.room_id) reauthBubble(login.room_id, claudeLoginOutcome(login)); },
 });
 const agentSupervisors = new Map(); // actor_id → 'pm2' | null (who restarts the agent after process.exit)
 const agentBootIds = new Map();     // actor_id → per-process id, tells a real restart from a reconnect
@@ -7649,8 +7650,7 @@ wss.on('connection', (ws, req) => {
     }
 
     if (msg.type === 'reauth_complete' && agentActorId) {
-      const login = claudeLogins.onComplete(agentActorId, msg);
-      if (login?.room_id) reauthBubble(login.room_id, claudeLoginOutcome(login));
+      claudeLogins.onComplete(agentActorId, msg);
       return;
     }
 
@@ -9718,6 +9718,7 @@ function roomClaudeTargets(roomId, label = null) {
 function claudeLoginOutcome(login) {
   const where = `Claude profile "${login.profile}" on ${login.hostname || 'the agent machine'}`;
   if (login.state === 'done') return `${where}: signed in`;
+  if (login.state === 'cancelled') return `${where}: sign-in cancelled`;
   if (login.state === 'timeout') return `${where}: sign-in timed out — try /reauth again`;
   return `${where}: sign-in failed${login.error ? ` (${login.error})` : ''} — try /reauth again`;
 }

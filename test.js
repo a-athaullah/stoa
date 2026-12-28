@@ -40007,10 +40007,12 @@ async function run() {
       const toAgent = [];
       const broadcasts = [];
       const signed = [];
+      const finished = [];
       const logins = cl.createClaudeLogins({
         sendToAgent: (id, m) => { toAgent.push([id, m]); return true; },
         broadcastGlobal: (m) => broadcasts.push(JSON.parse(JSON.stringify(m))),
         hasFeature: (id) => id !== 9, timeoutMs: 40, onSignedIn: (l) => signed.push(l.profile),
+        onFinished: (l) => finished.push([l.id, l.state, l.room_id]),
       });
       const a = logins.start({ actorId: 1, machineId: 'm1', hostname: 'mac', profile: 'qiscus', roomId: 5 });
       assert.strictEqual(a.status, 201);
@@ -40039,6 +40041,13 @@ async function run() {
       await new Promise(r => setTimeout(r, 70));
       assert.strictEqual(logins.get(b.login.id).state, 'timeout');
       assert.ok(toAgent.some(([id, m]) => id === 1 && m.type === 'reauth_cancel' && m.login_id === b.login.id), 'timeout kills the agent process');
+      const c = logins.start({ actorId: 1, machineId: 'm3', hostname: 'h3', profile: 'qiscus', roomId: 6 });
+      logins.cancel(c.login.id);
+      logins.cancel(c.login.id);
+      const d = logins.start({ actorId: 1, machineId: 'm4', hostname: 'h4', profile: 'qiscus', roomId: 6 });
+      logins.agentDisconnected(1);
+      assert.deepStrictEqual(finished, [[a.login.id, 'done', 5], [evil.login.id, 'failed', null], [b.login.id, 'timeout', 5],
+        [c.login.id, 'cancelled', 6], [d.login.id, 'failed', 6]], 'every ending is reported once, with its room');
     });
 
     await test('claude login (server) — older agent: default only, legacy messages without login id; disconnect fails its logins', () => {
@@ -40363,8 +40372,10 @@ async function run() {
       const asked = waitForWsMessage(A.ws, x => x.type === 'reauth_request' && x.profile === 'gmail', 3000);
       humanSend(roomA, '/reauth @cpsub');
       const m = await asked;
+      const told = waitForWsMessage(human, x => x.type === 'message_new' && x.message?.room_id === roomA && /"gmail".*: sign-in cancelled$/.test(x.message.content || ''), 3000);
       const cancelled = await req('DELETE', `/api/claude-login/${m.login_id}`);
       assert.strictEqual(cancelled.status, 200);
+      assert.strictEqual((await told).message.state, 'system_event', 'the room hears that its sign-in was cancelled');
       assert.strictEqual(db.prepare("SELECT COUNT(*) AS c FROM messages WHERE room_id=? AND content IN ('/reauth', '/reauth @cpsub')").get(roomA).c, 0, 'commands are not chat messages');
     });
 
