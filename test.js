@@ -6117,7 +6117,7 @@ require('readline').createInterface({ input: process.stdin }).on('line', () => {
       const raw = fs.readFileSync(file, 'utf8');
       assert.ok(!/secret prompt|sk-ant|"env"|"prompt"|"token"/.test(raw), 'nothing outside the schema is stored');
       const e = JSON.parse(raw);
-      assert.deepStrictEqual(Object.keys(e).sort(), ['actor_id', 'cause', 'harness', 'message_id', 'pid', 'recovered_at', 'recovery_count', 'resume_session_id', 'room_id', 'session_key', 'since', 'state', 'sub_agent_id', 'task_id', 'thread_id', 'updated_at', 'v'].sort());
+      assert.deepStrictEqual(Object.keys(e).sort(), ['actor_id', 'cause', 'claude_profile', 'harness', 'message_id', 'pid', 'recovered_at', 'recovery_count', 'resume_session_id', 'room_id', 'session_key', 'since', 'state', 'sub_agent_id', 'task_id', 'thread_id', 'updated_at', 'v'].sort());
       assert.deepStrictEqual([e.v, e.actor_id, e.session_key, e.room_id, e.thread_id, e.sub_agent_id, e.message_id, e.task_id, e.resume_session_id, e.state, e.cause, e.since, e.pid, e.recovered_at, e.recovery_count],
         [1, 12, WJ_KEY, 4501, 71988, 7, 900, 179, 'sid-1', 'turn_running', 'turn', '2026-11-15T22:00:00.000Z', 4242, null, 0]);
       assert.deepStrictEqual(j.list().map(x => x.session_key), [WJ_KEY]);
@@ -6447,6 +6447,99 @@ process.stdin.on('end', () => process.exit(0));
       assert.deepStrictEqual(entries(), [], 'closed session: entry removed');
     });
   });
+
+  // Claude profiles in stoa.js (task #59): env per profile, failure before spawning, auth retry that keeps the session.
+  {
+    const fsP = require('fs'), osP = require('os'), pathP = require('path');
+    const withProfileAgent = async (fn) => {
+      const stoa = require('./stoa.js');
+      const cp = require('./lib/claude-profiles');
+      const home = fsP.realpathSync(fsP.mkdtempSync(pathP.join(osP.tmpdir(), 'stoa-cp-agent-')));
+      const workdir = fsP.realpathSync(fsP.mkdtempSync(pathP.join(osP.tmpdir(), 'stoa-cp-wd-')));
+      const savedHome = process.env.HOME;
+      const savedKey = process.env.ANTHROPIC_API_KEY;
+      process.env.HOME = home;
+      process.env.ANTHROPIC_API_KEY = 'sk-inherited-agent-key';
+      const sent = [];
+      const envs = [];
+      const resumes = [];
+      let replies = [];
+      const mkSession = (env, resumeId = null) => ({ _systemPromptHash: null, _harness: 'claude', flags: [], env, resumeId,
+        on() {}, removeListener() {}, shutdown() {}, cancelTask: () => false,
+        send: async () => ({ content: replies.length ? replies.shift() : 'ok', sessionId: 'sess-1' }) });
+      const origLog = console.log, origErr = console.error;
+      console.log = () => {}; console.error = () => {};
+      stoa.__setDeps({ send: (m) => sent.push(m), doRestart: () => {},
+        getSession: (dir, room, env) => { envs.push(env); return mkSession(env, null); },
+        prepareResume: async (o) => { resumes.push({ rid: o.rid, env: o.env }); return mkSession(o.env, o.rid); } });
+      try {
+        stoa.activeTriggers.clear();
+        await fn({ stoa, cp, home, workdir, sent, envs, resumes, setReplies: (r) => { replies = r; },
+          run: (id, extra = {}) => stoa.processTrigger({ type: 'agent_trigger', room_id: 4601, message_id: id, prompt: 'x', workdir, ...extra }) });
+      } finally {
+        stoa.activeTriggers.clear(); stoa.__resetDeps();
+        for (const k of [...stoa.sessionPool.keys()]) if (k.includes('::4601::')) { stoa.sessionPool.delete(k); stoa.clearSessionIdleTimer(k); }
+        console.log = origLog; console.error = origErr;
+        process.env.HOME = savedHome;
+        if (savedKey === undefined) delete process.env.ANTHROPIC_API_KEY; else process.env.ANTHROPIC_API_KEY = savedKey;
+        fsP.rmSync(home, { recursive: true, force: true }); fsP.rmSync(workdir, { recursive: true, force: true });
+      }
+    };
+
+    await uta('stoa.js claude profiles — default profile: session env exactly as before (no CLAUDE_CONFIG_DIR, nothing removed); agent_complete names the profile', async () => {
+      await withProfileAgent(async ({ envs, sent, run }) => {
+        await run(91001);
+        assert.deepStrictEqual(Object.keys(envs[0]).sort(), ['STOA_ROOM_ID', 'STOA_THREAD_ID']);
+        const done = sent.find(m => m.type === 'agent_complete');
+        assert.strictEqual(done.claude_profile, 'default');
+        assert.strictEqual(done.claude_session_id, 'sess-1');
+      });
+    });
+
+    await uta('stoa.js claude profiles — named profile: its CLAUDE_CONFIG_DIR, inherited login variables removed, platform values still applied', async () => {
+      await withProfileAgent(async ({ cp, home, envs, sent, run }) => {
+        const p = cp.addProfile({ home, env: {}, name: 'qiscus' });
+        await run(91002, { claude_profile: 'qiscus' });
+        assert.strictEqual(envs[0].CLAUDE_CONFIG_DIR, p.config_dir);
+        for (const k of cp.CLAUDE_ACCOUNT_ENV) assert.strictEqual(envs[0][k], null, `${k} removed`);
+        assert.strictEqual(sent.find(m => m.type === 'agent_complete').claude_profile, 'qiscus');
+        await run(91003, { claude_profile: 'qiscus', base_url: 'https://platform.example', api_keys: ['plat-key'] });
+        assert.strictEqual(envs[1].ANTHROPIC_BASE_URL, 'https://platform.example');
+        assert.strictEqual(envs[1].ANTHROPIC_AUTH_TOKEN, 'plat-key');
+        assert.strictEqual(envs[1].CLAUDE_CONFIG_DIR, p.config_dir, 'an AI platform run keeps the profile folder (its session stays there)');
+        assert.strictEqual(envs[1].ANTHROPIC_API_KEY, null);
+      });
+    });
+
+    await uta('stoa.js claude profiles — unknown profile or missing folder: run fails before spawning, never on the default login, folder not created', async () => {
+      await withProfileAgent(async ({ cp, home, envs, sent, run }) => {
+        await run(91004, { claude_profile: 'ghost' });
+        const p = cp.addProfile({ home, env: {}, name: 'work' });
+        fsP.rmdirSync(p.config_dir);
+        await run(91005, { claude_profile: 'work' });
+        assert.strictEqual(envs.length, 0, 'no session started');
+        const done = sent.filter(m => m.type === 'agent_complete');
+        assert.deepStrictEqual(done.map(d => d.result_meta.exit_reason), ['error', 'error']);
+        assert.match(done[0].content, /Claude profile "ghost" cannot be used on .+does not exist/);
+        assert.match(done[1].content, /Claude profile "work" cannot be used on .+missing/);
+        assert.ok(!fsP.existsSync(p.config_dir), 'folder not created');
+      });
+    });
+
+    await uta('stoa.js claude profiles — not logged in: one retry that resumes the SAME session (keep_session), then the error names the profile', async () => {
+      await withProfileAgent(async ({ cp, home, sent, resumes, setReplies, run }) => {
+        cp.addProfile({ home, env: {}, name: 'qiscus' });
+        setReplies(['Not logged in · Please run /login', 'Not logged in · Please run /login']);
+        await run(91006, { claude_profile: 'qiscus', claude_session_id: 'sess-1' });
+        const reset = sent.find(m => m.type === 'agent_stream_reset');
+        assert.strictEqual(reset.keep_session, true);
+        assert.strictEqual(resumes.at(-1).rid, 'sess-1', 'resumed, not fresh');
+        const done = sent.find(m => m.type === 'agent_complete');
+        assert.strictEqual(done.result_meta.exit_reason, 'error');
+        assert.deepStrictEqual(done.result_meta.claude_auth, { profile: 'qiscus' });
+      });
+    });
+  }
 
   await uta('stoa.js work journal — a cancelled turn leaves no entry behind', async () => {
     await withJournalAgent(async ({ stoa, entries, until, trigger, done }) => {
@@ -39541,6 +39634,643 @@ async function run() {
 
     for (const s of sockets) { try { s.close(); } catch {} }
     db.prepare('DELETE FROM harness_account_snapshots WHERE machine_id IN (?, ?, ?, ?, ?)').run(M1, M2, M3, M4, M5);
+  }
+
+  console.log('\n[Claude Profiles — units]');
+  {
+    const cp = require('./lib/claude-profiles');
+    const cla = require('./lib/claude-login-agent');
+    const cl = require('./lib/claude-logins');
+    const cs = require('./claude-session');
+    const ha = require('./lib/harness-accounts');
+    const fsC = require('fs');
+    const osC = require('os');
+    const { EventEmitter } = require('events');
+    // A throwaway HOME: nothing here ever touches the real ~/.claude, ~/.stoa or Keychain.
+    const mkHome = () => fsC.realpathSync(fsC.mkdtempSync(path.join(osC.tmpdir(), 'stoa-cp-home-')));
+    const homes = [];
+    const home = () => { const h = mkHome(); homes.push(h); return h; };
+    const rejects = (fn, re, status) => {
+      let err = null;
+      try { fn(); } catch (e) { err = e; }
+      assert.ok(err, `expected rejection matching ${re}`);
+      assert.match(err.message, re);
+      if (status) assert.strictEqual(err.status, status);
+    };
+
+    await test('claude profiles — config dir: traversal, relative, home, default dir (inside / above), symlink out of home refused', () => {
+      const h = home();
+      const env = {};
+      rejects(() => cp.validateConfigDir('~/../escape', { home: h, env }), /\.\./);
+      rejects(() => cp.validateConfigDir('relative/dir', { home: h, env }), /absolute/);
+      rejects(() => cp.validateConfigDir('~', { home: h, env }), /inside the home/);
+      rejects(() => cp.validateConfigDir(h, { home: h, env }), /inside the home/);
+      rejects(() => cp.validateConfigDir('/tmp/stoa-outside-home', { home: h, env }), /inside the home/);
+      rejects(() => cp.validateConfigDir('~/.claude', { home: h, env }), /default Claude config/);
+      rejects(() => cp.validateConfigDir('~/.claude/projects/x', { home: h, env }), /default Claude config/);
+      // The agent's own CLAUDE_CONFIG_DIR is a default dir too: a folder above it is refused.
+      rejects(() => cp.validateConfigDir('~/cfg', { home: h, env: { CLAUDE_CONFIG_DIR: path.join(h, 'cfg', 'claude') } }), /default Claude config/);
+      const outside = fsC.mkdtempSync(path.join(osC.tmpdir(), 'stoa-cp-out-'));
+      homes.push(outside);
+      fsC.symlinkSync(outside, path.join(h, 'link-out'));
+      rejects(() => cp.validateConfigDir('~/link-out', { home: h, env }), /inside the home/);
+      rejects(() => cp.validateConfigDir('~/link-out/sub', { home: h, env }), /inside the home/);
+      rejects(() => cp.validateConfigDir('~/bad\nname', { home: h, env }), /invalid characters/);
+    });
+
+    await test('claude profiles — config dir: nested / overlapping profiles, foreign folder refused; empty or Claude-looking folder accepted (canonical NFC)', () => {
+      const h = home();
+      const env = {};
+      const other = path.join(h, '.claude-a');
+      rejects(() => cp.validateConfigDir('~/.claude-a/inner', { home: h, env, others: [other] }), /another profile/, 409);
+      rejects(() => cp.validateConfigDir('~', { home: h, env, others: [other] }), /inside the home/);
+      fsC.mkdirSync(path.join(h, 'docs'));
+      fsC.writeFileSync(path.join(h, 'docs', 'thesis.txt'), 'mine');
+      rejects(() => cp.validateConfigDir('~/docs', { home: h, env }), /does not look like a Claude config/);
+      fsC.mkdirSync(path.join(h, 'used'));
+      fsC.writeFileSync(path.join(h, 'used', '.claude.json'), '{}');
+      assert.strictEqual(cp.validateConfigDir('~/used', { home: h, env }), path.join(h, 'used'));
+      const nfd = 'cafe\u0301';
+      assert.strictEqual(cp.validateConfigDir(`~/${nfd}`, { home: h, env }), path.join(h, 'caf\u00e9'), 'stored as NFC');
+      fsC.symlinkSync(path.join(h, 'used'), path.join(h, 'alias'));
+      assert.strictEqual(cp.validateConfigDir('~/alias', { home: h, env }), path.join(h, 'used'), 'a symlink inside home resolves to its target');
+    });
+
+    await test('claude profiles — registry: add creates 0700 folder + 0600 file, default name reserved, duplicate / 11th refused, remove keeps the folder', () => {
+      const h = home();
+      const p = cp.addProfile({ home: h, env: {}, name: 'qiscus' });
+      assert.deepStrictEqual(p, { name: 'qiscus', config_dir: path.join(h, '.claude-qiscus') });
+      assert.strictEqual(fsC.statSync(p.config_dir).mode & 0o777, 0o700);
+      assert.strictEqual(fsC.statSync(cp.registryPath(h)).mode & 0o777, 0o600);
+      rejects(() => cp.addProfile({ home: h, env: {}, name: 'default' }), /reserved/);
+      rejects(() => cp.addProfile({ home: h, env: {}, name: 'Bad Name' }), /must match/);
+      rejects(() => cp.addProfile({ home: h, env: {}, name: 'qiscus' }), /already exists/, 409);
+      rejects(() => cp.addProfile({ home: h, env: {}, name: 'q2', config_dir: '~/.claude-qiscus/sub' }), /another profile/, 409);
+      for (let i = 2; i <= 10; i++) cp.addProfile({ home: h, env: {}, name: `p${i}` });
+      rejects(() => cp.addProfile({ home: h, env: {}, name: 'p11' }), /at most 10/, 409);
+      assert.strictEqual(cp.removeProfile({ home: h, name: 'qiscus' }), true);
+      assert.ok(fsC.existsSync(path.join(h, '.claude-qiscus')), 'folder kept');
+      assert.ok(!cp.readRegistry(h).profiles.some(x => x.name === 'qiscus'));
+      rejects(() => cp.removeProfile({ home: h, name: 'qiscus' }), /does not exist/, 404);
+      assert.ok(!fsC.existsSync(cp.registryPath(h) + '.lock'), 'lock released');
+    });
+
+    await test('claude profiles — corrupt registry: named profiles fail clearly, the file is not overwritten, default keeps working', () => {
+      const h = home();
+      fsC.mkdirSync(path.join(h, '.stoa'));
+      fsC.writeFileSync(cp.registryPath(h), '{not json');
+      rejects(() => cp.resolveProfileDir('qiscus', { home: h, env: {} }), /not valid JSON/);
+      rejects(() => cp.addProfile({ home: h, env: {}, name: 'qiscus' }), /not valid JSON/, 409);
+      assert.strictEqual(fsC.readFileSync(cp.registryPath(h), 'utf8'), '{not json', 'untouched');
+      assert.strictEqual(cp.resolveProfileDir('default', { home: h, env: {} }), null);
+      assert.ok(cp.listProfiles({ home: h, env: {} }).error);
+    });
+
+    await test('claude profiles — use time: missing folder → clear error and the folder is NOT created; symlink swapped later → refused', () => {
+      const h = home();
+      const p = cp.addProfile({ home: h, env: {}, name: 'work' });
+      assert.strictEqual(cp.resolveProfileDir('work', { home: h, env: {} }), p.config_dir);
+      fsC.rmdirSync(p.config_dir);
+      rejects(() => cp.resolveProfileDir('work', { home: h, env: {} }), /missing/, 404);
+      assert.ok(!fsC.existsSync(p.config_dir), 'not created');
+      rejects(() => cp.resolveProfileDir('ghost', { home: h, env: {} }), /does not exist on this machine/, 404);
+      fsC.mkdirSync(path.join(h, 'elsewhere'));
+      fsC.symlinkSync(path.join(h, 'elsewhere'), p.config_dir);
+      rejects(() => cp.resolveProfileDir('work', { home: h, env: {} }), /resolves elsewhere/);
+      const listed = cp.listProfiles({ home: h, env: {} }).profiles;
+      assert.deepStrictEqual(listed.map(x => [x.name, x.config_dir, x.status]), [['work', '~/.claude-work', 'invalid']]);
+    });
+
+    await test('claude profiles — env: default adds nothing (env identical to before); named sets CLAUDE_CONFIG_DIR and removes inherited login variables', () => {
+      assert.deepStrictEqual(cp.profileEnv(null), {});
+      const inherited = { PATH: '/bin', ANTHROPIC_API_KEY: 'sk-x', ANTHROPIC_AUTH_TOKEN: 't', ANTHROPIC_BASE_URL: 'https://x', CLAUDE_CODE_OAUTH_TOKEN: 'o',
+        CLAUDE_SECURESTORAGE_CONFIG_DIR: '/s', CLAUDE_CODE_USE_BEDROCK: '1', CLAUDE_CODE_USE_VERTEX: '1', CLAUDE_CODE_USE_FOUNDRY: '1', CLAUDE_CONFIG_DIR: '/agent/own' };
+      const overlay = { STOA_ROOM_ID: '1', ...cp.profileEnv('/home/u/.claude-q') };
+      const merged = cs.mergeEnv(inherited, overlay);
+      assert.deepStrictEqual(merged, { PATH: '/bin', CLAUDE_CONFIG_DIR: '/home/u/.claude-q', STOA_ROOM_ID: '1' });
+      // A platform run applies its own values after the profile overlay: they win over the removal.
+      const withPlatform = cs.mergeEnv(inherited, { ...cp.profileEnv('/home/u/.claude-q'), ANTHROPIC_BASE_URL: 'https://proxy', ANTHROPIC_AUTH_TOKEN: 'plat' });
+      assert.strictEqual(withPlatform.ANTHROPIC_BASE_URL, 'https://proxy');
+      assert.strictEqual(withPlatform.ANTHROPIC_AUTH_TOKEN, 'plat');
+      assert.strictEqual(withPlatform.ANTHROPIC_API_KEY, undefined);
+      assert.deepStrictEqual(cs.mergeEnv(inherited, { STOA_ROOM_ID: '1' }), { ...inherited, STOA_ROOM_ID: '1' }, 'default: inherited env untouched');
+      assert.strictEqual(cs.ENV_UNSET_SUPPORTED, true);
+      const sp = cp.spawnEnv('/home/u/.claude-q', inherited);
+      assert.strictEqual(sp.CLAUDE_CONFIG_DIR, '/home/u/.claude-q');
+      assert.ok(cp.CLAUDE_ACCOUNT_ENV.every(k => !(k in sp)));
+      assert.deepStrictEqual(cp.spawnEnv(null, inherited), inherited);
+    });
+
+    await test('claude profiles — session file path follows the config dir; default = the agent\'s own (CLAUDE_CONFIG_DIR else ~/.claude)', () => {
+      assert.strictEqual(cp.sessionFilePath('/w/x', 'abc', '/h/.claude-q', { home: '/h', env: {} }), '/h/.claude-q/projects/-w-x/abc.jsonl');
+      assert.strictEqual(cp.sessionFilePath('/w/x', 'abc', null, { home: '/h', env: {} }), '/h/.claude/projects/-w-x/abc.jsonl');
+      assert.strictEqual(cp.sessionFilePath('/w/x', 'abc', null, { home: '/h', env: { CLAUDE_CONFIG_DIR: '/c' } }), '/c/projects/-w-x/abc.jsonl');
+      assert.strictEqual(cp.sessionFilePath(null, 'abc'), null);
+    });
+
+    await test('claude profiles — inheritance: sub-agent NULL inherits, "default" forces the default login, name wins; stored values normalized', () => {
+      assert.strictEqual(cp.effectiveProfile(null, null), 'default');
+      assert.strictEqual(cp.effectiveProfile('qiscus', null), 'qiscus');
+      assert.strictEqual(cp.effectiveProfile('qiscus', { claude_profile: null }), 'qiscus');
+      assert.strictEqual(cp.effectiveProfile('qiscus', { claude_profile: 'default' }), 'default');
+      assert.strictEqual(cp.effectiveProfile(null, { claude_profile: 'gmail' }), 'gmail');
+      assert.strictEqual(cp.effectiveProfile('qiscus', { claude_profile: 'gmail' }), 'gmail');
+      assert.deepStrictEqual(cp.normalizeStoredProfile('default'), { value: 'default' });
+      assert.deepStrictEqual(cp.normalizeStoredProfile('default', { allowDefault: false }), { value: null });
+      assert.deepStrictEqual(cp.normalizeStoredProfile(''), { value: null });
+      assert.ok(cp.normalizeStoredProfile('../x').error);
+      assert.ok(cp.normalizeStoredProfile(5).error);
+    });
+
+    // A fake `claude auth login` process: records its spawn env and what reaches its stdin.
+    const fakeSpawner = () => {
+      const procs = [];
+      const spawn = (cmd, args, opts) => {
+        const p = new EventEmitter();
+        p.cmd = cmd; p.args = args; p.env = opts.env; p.killed = false; p.written = [];
+        p.stdout = new EventEmitter(); p.stderr = new EventEmitter();
+        p.stdin = { writable: true, write: (s) => p.written.push(s), on() {} };
+        p.kill = () => { p.killed = true; };
+        procs.push(p);
+        return p;
+      };
+      return { spawn, procs };
+    };
+
+    await test('claude login (agent) — two profiles at once: each code reaches its own process; foreign URL hosts never forwarded', () => {
+      const sent = [];
+      const { spawn, procs } = fakeSpawner();
+      const dirs = { qiscus: '/h/.claude-qiscus', gmail: '/h/.claude-gmail' };
+      const agent = cla.createClaudeLoginAgent({ send: (m) => sent.push(m), spawn, resolveProfileDir: (n) => dirs[n], spawnEnv: (d) => ({ CLAUDE_CONFIG_DIR: d }) });
+      agent.handle({ type: 'reauth_request', login_id: 'L1', profile: 'qiscus' });
+      agent.handle({ type: 'reauth_request', login_id: 'L2', profile: 'gmail' });
+      assert.deepStrictEqual(procs.map(p => [p.args.join(' '), p.env.CLAUDE_CONFIG_DIR]), [['auth login', dirs.qiscus], ['auth login', dirs.gmail]]);
+      procs[0].stdout.emit('data', Buffer.from('Open https://evil.example/cai/oauth/x and also https://claude.com.evil.io/x\n'));
+      assert.strictEqual(sent.filter(m => m.type === 'reauth_url').length, 0, 'no foreign URL forwarded');
+      procs[0].stdout.emit('data', Buffer.from('Visit: https://claude.com/cai/oauth/authorize?code=true&x=1).\n'));
+      procs[1].stderr.emit('data', Buffer.from('https://claude.ai/oauth/authorize?y=2\n'));
+      assert.deepStrictEqual(sent.filter(m => m.type === 'reauth_url').map(m => [m.login_id, m.profile, m.url]),
+        [['L1', 'qiscus', 'https://claude.com/cai/oauth/authorize?code=true&x=1'], ['L2', 'gmail', 'https://claude.ai/oauth/authorize?y=2']]);
+      agent.handle({ type: 'reauth_code', login_id: 'L2', profile: 'gmail', code: 'CODE-GMAIL' });
+      agent.handle({ type: 'reauth_code', login_id: 'L1', profile: 'qiscus', code: 'CODE-QISCUS' });
+      agent.handle({ type: 'reauth_code', login_id: 'STALE', profile: 'qiscus', code: 'CODE-STALE' });
+      agent.handle({ type: 'reauth_code', login_id: 'L1', profile: 'qiscus', code: 'two\nlines' });
+      assert.deepStrictEqual(procs[0].written, ['CODE-QISCUS\n']);
+      assert.deepStrictEqual(procs[1].written, ['CODE-GMAIL\n']);
+      let closed = null;
+      const agent2 = cla.createClaudeLoginAgent({ send: (m) => sent.push(m), spawn, resolveProfileDir: (n) => dirs[n], spawnEnv: (d) => ({ CLAUDE_CONFIG_DIR: d }), onLoginSuccess: (p, d) => { closed = [p, d]; } });
+      agent2.handle({ type: 'reauth_request', login_id: 'L3', profile: 'qiscus' });
+      procs[2].emit('close', 0);
+      assert.deepStrictEqual(sent.at(-1), { type: 'reauth_complete', login_id: 'L3', profile: 'qiscus', success: true, code: 0 });
+      assert.deepStrictEqual(closed, ['qiscus', dirs.qiscus], 'sessions of that profile are closed after sign-in');
+      assert.ok(!JSON.stringify(sent).includes('CODE-'), 'a code is never sent back');
+    });
+
+    await test('claude login (agent) — timeout, cancel, disconnect and a second request kill the process; missing profile dir fails without spawning', () => {
+      const sent = [];
+      const { spawn, procs } = fakeSpawner();
+      const timers = [];
+      const agent = cla.createClaudeLoginAgent({ send: (m) => sent.push(m), spawn, resolveProfileDir: (n) => { if (n === 'gone') { const e = new Error('Claude profile "gone": config folder is missing'); e.status = 404; throw e; } return '/h/.claude-' + n; }, spawnEnv: (d) => ({ CLAUDE_CONFIG_DIR: d }), loginTimeoutMs: 30 });
+      agent.handle({ type: 'reauth_request', login_id: 'A', profile: 'gone' });
+      assert.strictEqual(procs.length, 0, 'nothing spawned');
+      assert.match(sent.at(-1).error, /missing/);
+      assert.strictEqual(sent.at(-1).success, false);
+      agent.handle({ type: 'reauth_request', login_id: 'B', profile: 'one' });
+      agent.handle({ type: 'reauth_request', login_id: 'C', profile: 'one' });
+      assert.ok(procs[0].killed, 'an older process of the same profile is killed, not left blocking');
+      agent.handle({ type: 'reauth_cancel', login_id: 'C', profile: 'one' });
+      assert.ok(procs[1].killed);
+      agent.handle({ type: 'reauth_request', login_id: 'D', profile: 'two' });
+      agent.killAll();
+      assert.ok(procs[2].killed);
+      assert.deepStrictEqual(agent.active(), []);
+      agent.handle({ type: 'reauth_request', login_id: 'E', profile: 'three' });
+      timers.push(new Promise(r => setTimeout(r, 80)));
+      return Promise.all(timers).then(() => {
+        assert.ok(procs[3].killed, 'killed on timeout');
+        assert.deepStrictEqual(sent.at(-1), { type: 'reauth_complete', login_id: 'E', profile: 'three', success: false, code: -1, error: 'timed out', timed_out: true });
+      });
+    });
+
+    await test('claude login (agent) — logout runs claude auth logout under the profile\'s config dir; default keeps the agent env', async () => {
+      const sent = [];
+      const { spawn, procs } = fakeSpawner();
+      const agent = cla.createClaudeLoginAgent({ send: (m) => sent.push(m), spawn, resolveProfileDir: (n) => '/h/.claude-' + n, spawnEnv: (d) => (d ? { CLAUDE_CONFIG_DIR: d } : { AGENT: '1' }) });
+      agent.handle({ type: 'logout_request', request_id: 'r1', profile: 'q' });
+      agent.handle({ type: 'logout_request', request_id: 'r2' });
+      assert.deepStrictEqual(procs.map(p => [p.args.join(' '), p.env]), [['auth logout', { CLAUDE_CONFIG_DIR: '/h/.claude-q' }], ['auth logout', { AGENT: '1' }]]);
+      procs[0].emit('close', 0);
+      procs[1].emit('close', 1);
+      assert.deepStrictEqual(sent, [
+        { type: 'logout_complete', request_id: 'r1', profile: 'q', success: true },
+        { type: 'logout_complete', request_id: 'r2', profile: 'default', success: false, error: 'claude auth logout exited with code 1' },
+      ]);
+    });
+
+    await test('claude login (server) — one login per (machine, profile); answers only from the asked agent; the code is never on the login object or a broadcast', async () => {
+      const toAgent = [];
+      const broadcasts = [];
+      const signed = [];
+      const logins = cl.createClaudeLogins({
+        sendToAgent: (id, m) => { toAgent.push([id, m]); return true; },
+        broadcastGlobal: (m) => broadcasts.push(JSON.parse(JSON.stringify(m))),
+        hasFeature: (id) => id !== 9, timeoutMs: 40, onSignedIn: (l) => signed.push(l.profile),
+      });
+      const a = logins.start({ actorId: 1, machineId: 'm1', hostname: 'mac', profile: 'qiscus', roomId: 5 });
+      assert.strictEqual(a.status, 201);
+      assert.deepStrictEqual(toAgent.at(-1), [1, { type: 'reauth_request', login_id: a.login.id, profile: 'qiscus' }]);
+      assert.strictEqual(logins.start({ actorId: 1, machineId: 'm1', hostname: 'mac', profile: 'qiscus' }).status, 200, 'running one returned');
+      const b = logins.start({ actorId: 1, machineId: 'm1', hostname: 'mac', profile: 'gmail', roomId: 5 });
+      assert.strictEqual(b.status, 201, 'another profile runs at the same time');
+      assert.strictEqual(logins.onUrl(2, { login_id: a.login.id, url: 'https://claude.com/x' }), null, 'another agent is ignored');
+      assert.ok(logins.onUrl(1, { login_id: a.login.id, url: 'https://claude.com/cai/oauth/x' }));
+      assert.ok(logins.onUrl(1, { login_id: b.login.id, url: 'https://claude.ai/oauth/y' }));
+      assert.deepStrictEqual(logins.waitingInRoom(5).map(l => l.profile).sort(), ['gmail', 'qiscus']);
+      assert.strictEqual(logins.submitCode(a.login.id, 'x'.repeat(513)).status, 400);
+      assert.strictEqual(logins.submitCode(a.login.id, 'a\nb').status, 400);
+      assert.strictEqual(logins.submitCode('nope', 'SECRET-CODE-1').status, 404);
+      assert.strictEqual(logins.submitCode(a.login.id, ' SECRET-CODE-1 ').status, 202);
+      assert.deepStrictEqual(toAgent.at(-1), [1, { type: 'reauth_code', login_id: a.login.id, profile: 'qiscus', code: 'SECRET-CODE-1' }]);
+      assert.strictEqual(logins.submitCode(a.login.id, 'SECRET-CODE-2').status, 409, 'verifying: no second code');
+      assert.strictEqual(logins.onComplete(2, { login_id: a.login.id, success: true }), null);
+      assert.strictEqual(logins.onComplete(1, { login_id: a.login.id, success: true }).state, 'done');
+      assert.deepStrictEqual(signed, ['qiscus']);
+      const evil = logins.start({ actorId: 1, machineId: 'm2', hostname: 'h2', profile: 'qiscus' });
+      logins.onUrl(1, { login_id: evil.login.id, url: 'https://evil.example/phish' });
+      assert.strictEqual(logins.get(evil.login.id).state, 'failed', 'a foreign sign-in link ends the login');
+      assert.ok(!JSON.stringify(broadcasts).includes('SECRET-CODE'), 'code never broadcast');
+      assert.ok(!JSON.stringify(logins.list()).includes('SECRET-CODE'));
+      await new Promise(r => setTimeout(r, 70));
+      assert.strictEqual(logins.get(b.login.id).state, 'timeout');
+      assert.ok(toAgent.some(([id, m]) => id === 1 && m.type === 'reauth_cancel' && m.login_id === b.login.id), 'timeout kills the agent process');
+    });
+
+    await test('claude login (server) — older agent: default only, legacy messages without login id; disconnect fails its logins', () => {
+      const toAgent = [];
+      const logins = cl.createClaudeLogins({ sendToAgent: (id, m) => { toAgent.push([id, m]); return true; }, broadcastGlobal: () => {}, hasFeature: () => false });
+      assert.strictEqual(logins.start({ actorId: 9, machineId: 'm9', profile: 'qiscus' }).status, 409);
+      const l = logins.start({ actorId: 9, machineId: 'm9', profile: 'default' });
+      assert.deepStrictEqual(toAgent.at(-1), [9, { type: 'reauth_request' }]);
+      assert.ok(logins.onUrl(9, { url: 'https://claude.com/cai/oauth/z' }));
+      logins.submitCode(l.login.id, 'C0DE');
+      assert.deepStrictEqual(toAgent.at(-1), [9, { type: 'reauth_code', code: 'C0DE' }]);
+      logins.agentDisconnected(9);
+      assert.strictEqual(logins.get(l.login.id).state, 'failed');
+      const off = cl.createClaudeLogins({ sendToAgent: () => false, broadcastGlobal: () => {}, hasFeature: () => true });
+      assert.strictEqual(off.start({ actorId: 1, machineId: 'm', profile: 'default' }).status, 409);
+    });
+
+    await test('harness accounts — profile cards: snapshot keeps them sanitized (max 10); an older agent leaves the list unknown; rate limits land per profile, throttled per profile', async () => {
+      const s = ha.sanitizeSnapshot({ machine: { id: '0123456789abcdef' }, harnesses: { claude: null, codex: null },
+        claude_profiles: [{ name: 'q', config_dir: '~/.claude-q', status: 'ok', claude: { logged_in: true, token: 'sk-ant-x' } }, { name: 'default' }, { name: '../x' }, { name: 'q' }, { name: 'z', status: 'weird' }] });
+      assert.deepStrictEqual(s.claude_profiles.map(p => [p.name, p.status]), [['q', 'ok'], ['z', 'invalid']]);
+      assert.ok(!JSON.stringify(s).includes('sk-ant-x'));
+      assert.strictEqual(ha.sanitizeSnapshot({ machine: { id: '0123456789abcdef' }, harnesses: {} }).claude_profiles, null);
+      assert.strictEqual(ha.sanitizeRateLimits({ machine_id: '0123456789abcdef', harness: 'claude', profile: 'Bad', rate_limits: { status: 'allowed' } }), null);
+      assert.strictEqual(ha.sanitizeRateLimits({ machine_id: '0123456789abcdef', harness: 'claude', rate_limits: { status: 'allowed' } }).profile, 'default');
+      const Database = require('better-sqlite3');
+      const d = new Database(':memory:');
+      require('./lib/migrations').runMigrations(d, path.join(__dirname, 'migrations'), { log() {}, warn() {}, error() {} },
+        { schemaSql: fsC.readFileSync(path.join(__dirname, 'db', 'schema.sqlite.sql'), 'utf8') });
+      try {
+        d.prepare("INSERT INTO actors (id, name, type, claude_profile) VALUES (901, 'agent-a', 'ai', 'q')").run();
+        const M = 'aaaaaaaaaaaaaaaa';
+        let T = Date.parse('2026-12-28T10:00:00Z');
+        const sent = [];
+        const inst = ha.createHarnessAccounts({ db: d, broadcastGlobal: () => {}, sendToAgent: (id, m) => { sent.push(m); return true; },
+          isOnline: () => true, hasFeature: () => true, now: () => T, refreshWaitMs: 5, probeTimeoutMs: 5, usedBy: () => ({ q: [{ actor_id: 901, sub_agent_id: null, label: 'agent-a' }] }) });
+        inst.agentConnected(901, { id: M, hostname: 'mac', platform: 'darwin' });
+        assert.strictEqual(inst.profileNames(M), null, 'unknown before a snapshot');
+        inst.accept(901, { machine: { id: M, hostname: 'mac', platform: 'darwin' }, harnesses: { claude: null, codex: null }, request_id: sent.at(-1).request_id,
+          claude_profiles: [{ name: 'q', config_dir: '~/.claude-q', status: 'ok', claude: { installed: true, logged_in: true, account: { email: 'q@x.io', auth_method: 'claude.ai' }, limits_status: 'unavailable' } }] });
+        assert.deepStrictEqual(inst.profileNames(M), ['q']);
+        const rl = (profile, pct, status = 'allowed') => ({ machine_id: M, harness: 'claude', ...(profile ? { profile } : {}), rate_limits: { status, limits: [{ key: 'five_hour', label: '5h', used_pct: pct, resets_at: null, window_mins: 300 }] } });
+        assert.strictEqual(inst.acceptRateLimits(901, rl('q', 40)), true);
+        assert.strictEqual(inst.acceptRateLimits(901, rl(null, 70)), true, 'default card is throttled separately');
+        assert.strictEqual(inst.acceptRateLimits(901, rl('q', 41)), false, 'same profile within the gap: throttled');
+        assert.strictEqual(inst.acceptRateLimits(901, rl('ghost', 1)), false, 'a profile the snapshot does not list is dropped');
+        const m = inst.list().machines[0];
+        assert.strictEqual(m.claude_profiles[0].claude.limits[0].used_pct, 40);
+        assert.strictEqual(m.harnesses.claude.limits[0].used_pct, 70);
+        assert.ok(!('claude_profiles' in m.harnesses), 'profiles are not a harness');
+        assert.deepStrictEqual(m.claude_profiles[0].used_by, [{ actor_id: 901, sub_agent_id: null, label: 'agent-a' }]);
+        assert.strictEqual(m.can_manage, true);
+        // A manual refresh pings only the profile whose limits are stale.
+        T += 11 * 60 * 1000;
+        inst.acceptRateLimits(901, rl(null, 71));
+        await inst.refresh(M);
+        assert.deepStrictEqual(sent.at(-1).ping_profiles, ['q']);
+        assert.strictEqual(sent.at(-1).ping_limits, undefined, 'default saw an event just now');
+      } finally { d.close(); }
+    });
+
+    await test('work journal — claude_profile is recorded and validated', () => {
+      const wj = require('./lib/work-journal');
+      const dir = fsC.mkdtempSync(path.join(osC.tmpdir(), 'stoa-cp-wj-'));
+      homes.push(dir);
+      const j = wj.createWorkJournal({ baseDir: dir, actorId: 7, log: { warn() {}, error() {}, log() {} } });
+      const key = '/w::1::t:2';
+      assert.ok(j.upsert(key, { room_id: 1, thread_id: 2, state: 'turn_running', harness: 'claude', claude_profile: 'qiscus', resume_session_id: 'abc' }));
+      assert.strictEqual(j.get(key).claude_profile, 'qiscus');
+      j.upsert(key, { room_id: 1, state: 'turn_running', claude_profile: '../bad' });
+      assert.strictEqual(j.get(key).claude_profile, null);
+    });
+
+    for (const h of homes) { try { fsC.rmSync(h, { recursive: true, force: true }); } catch {} }
+  }
+
+  console.log('\n[Claude Profiles — server]');
+  {
+    const db = require('./db');
+    const sleepP = (ms) => new Promise(r => setTimeout(r, ms));
+    const MA = crypto.randomBytes(8).toString('hex');
+    const MB = crypto.randomBytes(8).toString('hex');
+    const sockets = [];
+    let A = null, B = null, roomA = null, roomB = null, pidA = null, human = null;
+    const profileCards = (names) => names.map(n => ({ name: n, config_dir: `~/.claude-${n}`, status: 'ok',
+      claude: { installed: true, logged_in: true, account: { email: `${n}@x.io`, auth_method: 'claude.ai' }, limits_status: 'unavailable' } }));
+    // Fake agent: registers, connects with features + machine, answers profile / sign-out requests from `answers`.
+    const cpAgent = async (name, machine, features) => {
+      const token = await mintInstallToken(name);
+      const reg = await req('POST', '/api/agent/register', { token });
+      assert.strictEqual(reg.status, 200, 'register');
+      const { actor_id: actorId, secret } = reg.body;
+      orphanActorIds.push(actorId);
+      const ws = await openWsConnection(`ws://${HOST}:${PORT}`);
+      sockets.push(ws);
+      const inbox = [];
+      const answers = {};
+      ws.on('message', raw => {
+        let m; try { m = JSON.parse(raw.toString()); } catch { return; }
+        inbox.push(m);
+        const a = answers[m.type];
+        if (a) ws.send(JSON.stringify({ ...a(m), request_id: m.request_id }));
+      });
+      const ready = waitForWsMessage(ws, m => m.type === 'agent_ready');
+      ws.send(JSON.stringify({ type: 'agent_connect', actor_id: actorId, secret, features, machine }));
+      await ready;
+      const wd = await req('POST', `/api/actors/${actorId}/workdirs`, { path: `/tmp/stoa-test-cp-${actorId}`, label: 'cp' });
+      return { actorId, secret, ws, inbox, answers, workdirId: wd.body?.id };
+    };
+    const humanSend = (roomId, content, threadId) => human.send(JSON.stringify({ type: 'send_message', room_id: roomId, content, ...(threadId ? { thread_id: threadId } : {}) }));
+    const noMessageContains = (needle, roomId = null) => db.prepare(`SELECT COUNT(*) AS c FROM messages WHERE content LIKE ?${roomId ? ' AND room_id=?' : ''}`).get(`%${needle}%`, ...(roomId ? [roomId] : [])).c === 0;
+
+    await test('Setup — claude-profiles agents (one with the feature, one older), rooms, accounts snapshot with two profiles', async () => {
+      A = await cpAgent('__test-cp-agent', { id: MA, hostname: 'cp-mac', platform: 'darwin' }, ['harness_accounts', 'claude_profiles']);
+      const probe = await waitUntil(() => A.inbox.find(m => m.type === 'harness_accounts_request'), 3000);
+      A.ws.send(JSON.stringify({ type: 'harness_accounts', request_id: probe.request_id, machine: { id: MA, hostname: 'cp-mac', platform: 'darwin' },
+        probed_at: new Date().toISOString(), harnesses: { claude: null, codex: null }, claude_profiles: profileCards(['qiscus', 'gmail']) }));
+      await waitUntil(() => db.prepare('SELECT payload FROM harness_account_snapshots WHERE machine_id=?').get(MA)?.payload.includes('qiscus'), 3000);
+      B = await cpAgent('__test-cp-old', { id: MB, hostname: 'cp-old', platform: 'linux' }, ['harness_accounts']);
+      let r = await req('POST', '/api/rooms', { title: '__cp-room-a__', workdir_id: A.workdirId, participant_ids: [A.actorId] });
+      assert.strictEqual(r.status, 200, JSON.stringify(r.body));
+      roomA = r.body.id; testRoomIds.push(roomA);
+      r = await req('POST', '/api/rooms', { title: '__cp-room-b__', workdir_id: B.workdirId, participant_ids: [B.actorId] });
+      assert.strictEqual(r.status, 200, JSON.stringify(r.body));
+      roomB = r.body.id; testRoomIds.push(roomB);
+      pidA = db.prepare('SELECT id FROM room_participants WHERE room_id=? AND actor_id=?').get(roomA, A.actorId).id;
+      human = await openWsConnection(`ws://${HOST}:${PORT}`, cookieHeader());
+      sockets.push(human);
+      human.send(JSON.stringify({ type: 'join_room', room_id: roomA }));
+      await waitForWsMessage(human, m => m.type === 'history');
+    });
+
+    await test('claude profile — PATCH actor: unknown name 400, known name stored, "default" = NULL; GET /api/actors lists the machine\'s profiles', async () => {
+      let r = await req('PATCH', `/api/actors/${A.actorId}`, { claude_profile: 'nope' });
+      assert.strictEqual(r.status, 400);
+      assert.match(r.body.error, /does not exist/);
+      r = await req('PATCH', `/api/actors/${A.actorId}`, { claude_profile: '../etc' });
+      assert.strictEqual(r.status, 400);
+      r = await req('PATCH', `/api/actors/${A.actorId}`, { claude_profile: 'qiscus' });
+      assert.strictEqual(r.status, 200, JSON.stringify(r.body));
+      assert.strictEqual(r.body.claude_profile, 'qiscus');
+      const me = (await req('GET', '/api/actors')).body.find(a => a.id === A.actorId);
+      assert.strictEqual(me.claude_profile, 'qiscus');
+      assert.deepStrictEqual(me.claude_profiles, ['qiscus', 'gmail']);
+      assert.strictEqual((await req('GET', '/api/actors')).body.find(a => a.id === B.actorId).claude_profiles, null, 'older agent: unknown');
+      r = await req('PATCH', `/api/actors/${A.actorId}`, { claude_profile: 'default' });
+      assert.strictEqual(r.body.claude_profile, null);
+      await req('PATCH', `/api/actors/${A.actorId}`, { claude_profile: 'qiscus' });
+    });
+
+    await test('claude profile — sub-agent create/update: inherit / "default" / name; codex harness + profile → 400; unknown → 400', async () => {
+      let r = await req('POST', `/api/actors/${A.actorId}/sub-agents`, { label: 'cpsub', tier: 'quick', claude_profile: 'gmail' });
+      assert.strictEqual(r.status, 201, JSON.stringify(r.body));
+      const sa = r.body;
+      assert.strictEqual(sa.claude_profile, 'gmail');
+      r = await req('POST', `/api/actors/${A.actorId}/sub-agents`, { label: 'cpcodex', harness: 'codex', claude_profile: 'gmail' });
+      assert.strictEqual(r.status, 400);
+      assert.match(r.body.error, /only for the claude harness/);
+      r = await req('POST', `/api/actors/${A.actorId}/sub-agents`, { label: 'cpbad', claude_profile: 'ghost' });
+      assert.strictEqual(r.status, 400);
+      r = await req('PATCH', `/api/sub-agents/${sa.id}`, { claude_profile: 'default' });
+      assert.strictEqual(r.status, 200);
+      let list = (await req('GET', `/api/actors/${A.actorId}/sub-agents`)).body;
+      assert.strictEqual(list.find(s => s.id === sa.id).effective_claude_profile, 'default', 'explicit default beats the parent profile');
+      await req('PATCH', `/api/sub-agents/${sa.id}`, { claude_profile: null });
+      list = (await req('GET', `/api/actors/${A.actorId}/sub-agents`)).body;
+      assert.strictEqual(list.find(s => s.id === sa.id).effective_claude_profile, 'qiscus', 'NULL inherits the parent');
+      await req('PATCH', `/api/sub-agents/${sa.id}`, { claude_profile: 'gmail' });
+      assert.strictEqual((await req('POST', `/api/rooms/${roomA}/sub-agents`, { sub_agent_id: sa.id })).status, 200);
+    });
+
+    let threadA = null;
+    await test('claude profile — trigger carries the profile; a session of another profile is not resumed (row kept, overwritten on completion)', async () => {
+      await req('PATCH', `/api/actors/${A.actorId}`, { claude_profile: null });
+      let trig = waitForWsMessage(A.ws, m => m.type === 'agent_trigger' && !m.sub_agent && m.room_id === roomA, 5000);
+      humanSend(roomA, 'cp first message');
+      let m = await trig;
+      threadA = m.thread_id || null;
+      assert.strictEqual(m.claude_profile, 'default');
+      A.ws.send(JSON.stringify({ type: 'agent_complete', room_id: roomA, message_id: m.message_id, content: 'one', claude_session_id: 'sess-default-1' }));
+      const rowOf = () => db.prepare('SELECT claude_session_id, claude_profile FROM ai_sessions WHERE participant_id=? AND thread_id=? AND sub_agent_id IS NULL').get(pidA, threadA || 0);
+      await waitUntil(() => rowOf()?.claude_session_id === 'sess-default-1', 3000);
+      assert.strictEqual(rowOf().claude_profile, 'default', 'older-agent style completion without claude_profile = default');
+      await req('PATCH', `/api/actors/${A.actorId}`, { claude_profile: 'qiscus' });
+      trig = waitForWsMessage(A.ws, x => x.type === 'agent_trigger' && !x.sub_agent && x.room_id === roomA, 5000);
+      humanSend(roomA, 'cp second message', threadA);
+      m = await trig;
+      assert.strictEqual(m.claude_profile, 'qiscus');
+      assert.strictEqual(m.claude_session_id, null, 'default-profile session not resumed under qiscus');
+      assert.deepStrictEqual(rowOf(), { claude_session_id: 'sess-default-1', claude_profile: 'default' }, 'row kept');
+      // The profile changed again while this run was going: the agent's echo decides the label.
+      await req('PATCH', `/api/actors/${A.actorId}`, { claude_profile: 'gmail' });
+      A.ws.send(JSON.stringify({ type: 'agent_complete', room_id: roomA, message_id: m.message_id, content: 'two', claude_session_id: 'sess-q-1', claude_profile: 'qiscus' }));
+      await waitUntil(() => rowOf()?.claude_session_id === 'sess-q-1', 3000);
+      assert.strictEqual(rowOf().claude_profile, 'qiscus');
+      await req('PATCH', `/api/actors/${A.actorId}`, { claude_profile: 'qiscus' });
+      trig = waitForWsMessage(A.ws, x => x.type === 'agent_trigger' && !x.sub_agent && x.room_id === roomA, 5000);
+      humanSend(roomA, 'cp third message', threadA);
+      m = await trig;
+      assert.strictEqual(m.claude_session_id, 'sess-q-1', 'same profile: resumed');
+      await completeRun(A.ws, roomA, m);
+    });
+
+    await test('claude profile — an agent without the feature never runs a named profile: the run fails asking for an update', async () => {
+      db.prepare('UPDATE actors SET claude_profile=? WHERE id=?').run('qiscus', B.actorId);
+      const triggered = [];
+      const onMsg = raw => { try { const m = JSON.parse(raw.toString()); if (m.type === 'agent_trigger') triggered.push(m); } catch {} };
+      B.ws.on('message', onMsg);
+      const h2 = await openWsConnection(`ws://${HOST}:${PORT}`, cookieHeader());
+      sockets.push(h2);
+      h2.send(JSON.stringify({ type: 'join_room', room_id: roomB }));
+      await waitForWsMessage(h2, x => x.type === 'history');
+      h2.send(JSON.stringify({ type: 'send_message', room_id: roomB, content: 'cp old agent message' }));
+      const row = await waitUntil(() => db.prepare("SELECT content, state FROM messages WHERE room_id=? AND participant_id IN (SELECT id FROM room_participants WHERE actor_id=?) AND state='error' ORDER BY id DESC LIMIT 1").get(roomB, B.actorId), 5000);
+      assert.match(row.content, /Claude profile "qiscus" needs a newer Stoa client/);
+      assert.strictEqual(triggered.length, 0, 'no agent_trigger sent');
+      B.ws.off('message', onMsg);
+      db.prepare('UPDATE actors SET claude_profile=NULL WHERE id=?').run(B.actorId);
+    });
+
+    await test('claude profile — agent_stream_reset: keep_session keeps every row; otherwise only the run\'s own (sub-agent, thread) row goes; another agent is ignored', async () => {
+      const ins = db.prepare("INSERT INTO ai_sessions (participant_id, room_id, claude_session_id, thread_id, sub_agent_id, status) VALUES (?,?,?,?,?,'idle')");
+      const saId = (await req('GET', `/api/actors/${A.actorId}/sub-agents`)).body.find(s => s.label === 'cpsub').id;
+      ins.run(pidA, roomA, 'other-thread', 987654, null);
+      ins.run(pidA, roomA, 'sub-same-thread', threadA || 0, saId);
+      const trig = waitForWsMessage(A.ws, x => x.type === 'agent_trigger' && !x.sub_agent && x.room_id === roomA, 5000);
+      humanSend(roomA, 'cp reset message', threadA);
+      const m = await trig;
+      const count = () => db.prepare('SELECT COUNT(*) AS c FROM ai_sessions WHERE participant_id=? AND room_id=?').get(pidA, roomA).c;
+      const before = count();
+      B.ws.send(JSON.stringify({ type: 'agent_stream_reset', room_id: roomA, message_id: m.message_id }));
+      A.ws.send(JSON.stringify({ type: 'agent_stream_reset', room_id: roomA, message_id: m.message_id, keep_session: true }));
+      await sleepP(200);
+      assert.strictEqual(count(), before, 'auth reset and foreign agent: nothing deleted');
+      A.ws.send(JSON.stringify({ type: 'agent_stream_reset', room_id: roomA, message_id: m.message_id }));
+      await waitUntil(() => count() === before - 1, 3000);
+      assert.ok(!db.prepare('SELECT 1 FROM ai_sessions WHERE participant_id=? AND thread_id=? AND sub_agent_id IS NULL').get(pidA, threadA || 0), 'own row gone');
+      assert.ok(db.prepare("SELECT 1 FROM ai_sessions WHERE claude_session_id='other-thread'").get(), 'other thread kept');
+      assert.ok(db.prepare("SELECT 1 FROM ai_sessions WHERE claude_session_id='sub-same-thread'").get(), 'sub-agent session kept');
+      // Still not logged in: the server writes the sign-in-again text with the machine it knows.
+      A.ws.send(JSON.stringify({ type: 'agent_complete', room_id: roomA, message_id: m.message_id, content: 'Not logged in · Please run /login',
+        result_meta: { exit_reason: 'error', claude_auth: { profile: 'qiscus', hostname: 'spoofed', machine_id: 'ffffffffffffffff' } } }));
+      const row = await waitUntil(() => db.prepare("SELECT content, result_meta, state FROM messages WHERE id=? AND state='error'").get(m.message_id), 3000);
+      assert.strictEqual(row.content, 'Claude profile "qiscus" on cp-mac is not logged in. Sign in again to continue.');
+      const meta = JSON.parse(row.result_meta);
+      assert.deepStrictEqual(meta.claude_auth, { profile: 'qiscus', machine_id: MA, hostname: 'cp-mac' });
+    });
+
+    let loginQ = null, loginG = null;
+    await test('claude login API — two profiles at once; each code reaches its own login id; codes never stored; cancel kills; re-POST returns the running one', async () => {
+      let r = await req('POST', '/api/claude-login', { machine_id: MA, profile: 'Bad Name' });
+      assert.strictEqual(r.status, 400);
+      r = await req('POST', '/api/claude-login', { machine_id: 'ffffffffffffffff', profile: 'qiscus' });
+      assert.strictEqual(r.status, 404);
+      r = await req('POST', '/api/claude-login', { machine_id: MA, profile: 'qiscus', room_id: roomA });
+      assert.strictEqual(r.status, 201, JSON.stringify(r.body));
+      loginQ = r.body;
+      assert.deepStrictEqual([loginQ.state, loginQ.profile, loginQ.hostname, loginQ.room_id], ['starting', 'qiscus', 'cp-mac', roomA]);
+      assert.strictEqual((await req('POST', '/api/claude-login', { machine_id: MA, profile: 'qiscus' })).body.id, loginQ.id);
+      r = await req('POST', '/api/claude-login', { machine_id: MA, profile: 'gmail' });
+      assert.strictEqual(r.status, 201);
+      loginG = r.body;
+      const asked = A.inbox.filter(m => m.type === 'reauth_request').slice(-2);
+      assert.deepStrictEqual(asked.map(m => [m.login_id, m.profile]), [[loginQ.id, 'qiscus'], [loginG.id, 'gmail']]);
+      B.ws.send(JSON.stringify({ type: 'reauth_url', login_id: loginQ.id, url: 'https://claude.com/forged' }));
+      const linkBubble = waitForWsMessage(human, x => x.type === 'message_new' && x.message?.content?.includes('Authenticate with Claude'), 3000);
+      A.ws.send(JSON.stringify({ type: 'reauth_url', login_id: loginQ.id, profile: 'qiscus', url: 'https://claude.com/cai/oauth/authorize?q=1' }));
+      A.ws.send(JSON.stringify({ type: 'reauth_url', login_id: loginG.id, profile: 'gmail', url: 'https://claude.ai/oauth/authorize?g=1' }));
+      assert.match((await linkBubble).message.content, /profile "qiscus" on cp-mac/);
+      const list = await waitUntil(async () => { const l = (await req('GET', '/api/claude-login')).body.logins; return l.filter(x => x.state === 'url').length >= 2 && l; }, 3000);
+      assert.strictEqual(list.find(x => x.id === loginQ.id).url, 'https://claude.com/cai/oauth/authorize?q=1', 'forged URL from another agent ignored');
+      assert.strictEqual((await req('POST', `/api/claude-login/${loginQ.id}/code`, { code: 'x'.repeat(513) })).status, 400);
+      const qCode = waitForWsMessage(A.ws, x => x.type === 'reauth_code' && x.login_id === loginQ.id, 3000);
+      assert.strictEqual((await req('POST', `/api/claude-login/${loginQ.id}/code`, { code: 'CPCODE-Q-7731' })).status, 202);
+      assert.strictEqual((await qCode).code, 'CPCODE-Q-7731');
+      assert.strictEqual((await req('POST', `/api/claude-login/${loginQ.id}/code`, { code: 'CPCODE-Q-again' })).status, 409);
+      const cancel = waitForWsMessage(A.ws, x => x.type === 'reauth_cancel' && x.login_id === loginG.id, 3000);
+      r = await req('DELETE', `/api/claude-login/${loginG.id}`);
+      assert.strictEqual(r.body.state, 'cancelled');
+      await cancel;
+      const done = waitForWsMessage(human, x => x.type === 'message_new' && /signed in/.test(x.message?.content || ''), 3000);
+      A.ws.send(JSON.stringify({ type: 'reauth_complete', login_id: loginQ.id, profile: 'qiscus', success: true, code: 0 }));
+      await done;
+      assert.ok(noMessageContains('CPCODE-'), 'no code in the messages table');
+    });
+
+    await test('REAUTH: is always intercepted — never stored, with or without a waiting sign-in; routed to the room\'s waiting login', async () => {
+      const ev = waitForWsMessage(human, x => x.type === 'system_event' && /No sign-in is waiting/.test(x.status || ''), 3000);
+      humanSend(roomA, 'REAUTH:CPSECRET-NOLOGIN-1');
+      await ev;
+      const r = await req('POST', '/api/claude-login', { machine_id: MA, profile: 'gmail', room_id: roomA });
+      assert.strictEqual(r.status, 201);
+      A.ws.send(JSON.stringify({ type: 'reauth_url', login_id: r.body.id, profile: 'gmail', url: 'https://claude.ai/oauth/authorize?g=2' }));
+      await waitUntil(async () => (await req('GET', '/api/claude-login')).body.logins.some(x => x.id === r.body.id && x.state === 'url'), 3000);
+      const code = waitForWsMessage(A.ws, x => x.type === 'reauth_code' && x.login_id === r.body.id, 3000);
+      humanSend(roomA, 'REAUTH: CPSECRET-ROOM-2 ');
+      assert.strictEqual((await code).code, 'CPSECRET-ROOM-2');
+      A.ws.send(JSON.stringify({ type: 'reauth_complete', login_id: r.body.id, profile: 'gmail', success: false, code: 1, error: 'claude auth login exited with code 1' }));
+      await sleepP(150);
+      assert.ok(noMessageContains('CPSECRET-'), 'REAUTH: messages never reach the DB');
+    });
+
+    await test('/reauth in a room: several logins → claude_login_choose (nothing started); @Label narrows to one and starts it', async () => {
+      const before = A.inbox.filter(m => m.type === 'reauth_request').length;
+      const choose = waitForWsMessage(human, x => x.type === 'claude_login_choose' && x.room_id === roomA, 3000);
+      humanSend(roomA, '/reauth');
+      const c = await choose;
+      assert.strictEqual(c.action, 'reauth');
+      assert.deepStrictEqual(c.targets.map(t => [t.machine_id, t.profile, t.labels]).sort(), [[MA, 'gmail', ['cpsub']], [MA, 'qiscus', ['__test-cp-agent']]].sort());
+      await sleepP(100);
+      assert.strictEqual(A.inbox.filter(m => m.type === 'reauth_request').length, before, 'nothing started');
+      const asked = waitForWsMessage(A.ws, x => x.type === 'reauth_request' && x.profile === 'gmail', 3000);
+      humanSend(roomA, '/reauth @cpsub');
+      const m = await asked;
+      const cancelled = await req('DELETE', `/api/claude-login/${m.login_id}`);
+      assert.strictEqual(cancelled.status, 200);
+      assert.strictEqual(db.prepare("SELECT COUNT(*) AS c FROM messages WHERE room_id=? AND content IN ('/reauth', '/reauth @cpsub')").get(roomA).c, 0, 'commands are not chat messages');
+    });
+
+    await test('claude profiles API — add / remove through the machine\'s agent; remove refused (409 used_by) while selected; sign-out 200 / 502', async () => {
+      A.answers.claude_profile_add = (m) => (m.name === 'taken'
+        ? { type: 'claude_profile_result', ok: false, status: 409, error: 'profile "taken" already exists' }
+        : { type: 'claude_profile_result', ok: true, profile: { name: m.name, config_dir: `~/.claude-${m.name}` } });
+      A.answers.claude_profile_remove = () => ({ type: 'claude_profile_result', ok: true });
+      A.answers.logout_request = (m) => ({ type: 'logout_complete', profile: m.profile, success: m.profile !== 'gmail', ...(m.profile === 'gmail' ? { error: 'claude auth logout exited with code 1' } : {}) });
+      let r = await req('POST', '/api/claude-profiles', { machine_id: MA, name: 'newp' });
+      assert.strictEqual(r.status, 201, JSON.stringify(r.body));
+      assert.deepStrictEqual(r.body, { name: 'newp', config_dir: '~/.claude-newp' });
+      assert.strictEqual(A.inbox.find(m => m.type === 'claude_profile_add').name, 'newp');
+      assert.strictEqual((await req('POST', '/api/claude-profiles', { machine_id: MA, name: 'taken' })).status, 409);
+      assert.strictEqual((await req('POST', '/api/claude-profiles', { machine_id: MA, name: 'default' })).status, 400);
+      assert.strictEqual((await req('POST', '/api/claude-profiles', { machine_id: MB, name: 'x1' })).status, 409, 'older agent cannot manage');
+      r = await req('DELETE', '/api/claude-profiles', { machine_id: MA, name: 'qiscus' });
+      assert.strictEqual(r.status, 409);
+      assert.deepStrictEqual(r.body.used_by, [{ actor_id: A.actorId, sub_agent_id: null, label: '__test-cp-agent' }]);
+      assert.strictEqual((await req('DELETE', '/api/claude-profiles', { machine_id: MA, name: 'newp' })).status, 200);
+      assert.strictEqual((await req('POST', '/api/claude-logout', { machine_id: MA, profile: 'qiscus' })).status, 200);
+      r = await req('POST', '/api/claude-logout', { machine_id: MA, profile: 'gmail' });
+      assert.strictEqual(r.status, 502);
+      assert.match(r.body.error, /exited with code 1/);
+      assert.strictEqual((await req('POST', '/api/claude-logout', { machine_id: MB, profile: 'default' })).status, 409);
+    });
+
+    await test('claude profiles — owner session only: agent credentials get 401/403 on every route', async () => {
+      const saved = sessionCookie; sessionCookie = null;
+      try {
+        const h = { 'x-agent-id': String(A.actorId), 'x-agent-secret': A.secret };
+        for (const [method, p, body] of [['GET', '/api/claude-login'], ['POST', '/api/claude-login', { machine_id: MA, profile: 'qiscus' }],
+          ['POST', '/api/claude-profiles', { machine_id: MA, name: 'evil' }], ['DELETE', '/api/claude-profiles', { machine_id: MA, name: 'gmail' }],
+          ['POST', '/api/claude-logout', { machine_id: MA, profile: 'qiscus' }], ['POST', `/api/claude-login/${'a'.repeat(24)}/code`, { code: 'x' }]]) {
+          const r = await req(method, p, body || null, h);
+          assert.ok(r.status === 401 || r.status === 403, `${method} ${p} → ${r.status}`);
+        }
+      } finally { sessionCookie = saved; }
+    });
+
+    await test('GET /api/usage/accounts — profile cards with used_by (default too) and can_manage', async () => {
+      const m = (await req('GET', '/api/usage/accounts')).body.machines.find(x => x.machine_id === MA);
+      assert.deepStrictEqual(m.claude_profiles.map(p => p.name), ['qiscus', 'gmail']);
+      assert.deepStrictEqual(m.claude_profiles.find(p => p.name === 'qiscus').used_by.map(u => u.label), ['__test-cp-agent']);
+      assert.deepStrictEqual(m.claude_profiles.find(p => p.name === 'gmail').used_by.map(u => u.label), ['__test-cp-agent/cpsub']);
+      assert.deepStrictEqual(m.default_used_by, []);
+      assert.strictEqual(m.can_manage, true);
+      assert.strictEqual((await req('GET', '/api/usage/accounts')).body.machines.find(x => x.machine_id === MB)?.can_manage ?? false, false);
+    });
+
+    for (const s of sockets) { try { s.close(); } catch {} }
+    db.prepare('DELETE FROM harness_account_snapshots WHERE machine_id IN (?, ?)').run(MA, MB);
   }
 
   console.log('\n[Test Teardown]');
