@@ -2368,6 +2368,19 @@ pre:hover .h-copy-btn { opacity: 1; pointer-events: auto; }
   font-family: var(--h-sans);
 }
 
+.h-rsb-cp { display: flex; flex-direction: column; gap: 3px; margin-top: 6px; }
+.h-rsb-cp-row { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.h-rsb-cp-label { font-size: 11px; color: var(--h-ink-mute); white-space: nowrap; }
+.h-rsb-cp-select {
+  flex: 1 1 auto; min-width: 0; max-width: 100%;
+  padding: 4px 8px; border: 1px solid var(--h-border); border-radius: 8px;
+  background: var(--h-surface); color: var(--h-ink);
+  font-family: var(--h-sans); font-size: 12px; cursor: pointer;
+}
+.h-rsb-cp-select:disabled { opacity: .6; cursor: progress; }
+.h-rsb-cp-select:focus-visible { outline: 2px solid var(--h-accent); outline-offset: 1px; }
+.h-rsb-cp-hint { font-size: 11px; line-height: 1.35; color: var(--h-ink-faint); }
+
 /* ── Thread panel ─────────────────────────────────────────────────────────── */
 .h-thread-panel {
   position: relative;
@@ -3077,6 +3090,7 @@ pre:hover .h-copy-btn { opacity: 1; pointer-events: auto; }
 @media (max-width: 1023px) {
   .h-room-sidebar { display: none; }
   .h-rsb-popover { width: calc(100vw - 24px); right: 12px !important; }
+  .h-rsb-cp-select { min-height: 36px; font-size: 16px; }
   #chat-body-row { position: relative; overflow: hidden; }
   #chat-feed-col {
     position: absolute;

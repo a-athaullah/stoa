@@ -7,6 +7,8 @@ let _rsbActiveBtn = null;
 let _rsbPopover = null;
 let _rsbOutsideListener = null;
 let _rsbReloadAgents = null;
+let _rsbCpRoomId = null;
+const _rsbCpControls = new Map(); // actorId -> (claude_profile) => void, for the open Agents popover
 
 let _rsbTooltipEl = null;
 
@@ -245,12 +247,76 @@ function renderRoomSidebar(room, participants) {
         ]);
         if (seq !== loadSeq) return;
         body.innerHTML = '';
+        _rsbCpControls.clear();
+        _rsbCpRoomId = room.id;
         renderParticipants(parts, allActors);
         renderSubAgents(subAgents);
       } catch (err) {
         if (seq !== loadSeq) return;
         body.innerHTML = `<div style="font-size:12.5px;color:var(--h-red)">failed to load</div>`;
       }
+    }
+
+    // Per-room Claude profile of one AI participant. Shown for a claude agent, and for any agent with a stored value so it can be cleared.
+    function claudeProfileControl(p, actor) {
+      if (!actor || typeof _cpFillSelect !== 'function') return null;
+      const claude = (actor.adapter || 'claude') === 'claude';
+      let stored = p.claude_profile || '';
+      if (!claude && !stored) return null;
+      const wrap = document.createElement('div');
+      wrap.className = 'h-rsb-cp';
+      const id = `rsb-cp-${room.id}-${actor.id}`;
+      const line = document.createElement('div');
+      line.className = 'h-rsb-cp-row';
+      const lbl = document.createElement('label');
+      lbl.className = 'h-rsb-cp-label';
+      lbl.htmlFor = id;
+      lbl.textContent = 'Claude profile';
+      const sel = document.createElement('select');
+      sel.className = 'h-rsb-cp-select';
+      sel.id = id;
+      sel.name = 'room-claude-profile';
+      const hint = document.createElement('div');
+      hint.className = 'h-rsb-cp-hint';
+      hint.id = `${id}-hint`;
+      sel.setAttribute('aria-describedby', hint.id);
+      let saving = false;
+      const fill = () => {
+        _cpFillSelect(sel, actor, stored, [['', _cpInheritText(actor)], ['default', 'default']]);
+        if (!claude) [...sel.options].forEach(o => { if (o.value && o.value !== stored) o.remove(); });
+        hint.textContent = claude
+          ? _cpHintText(actor, 'Applies to this room only. Changing it starts a new session here; sub-agents on inherit follow it.')
+          : `${actor.name || 'This agent'} does not run on Claude, so this setting is ignored. Choose inherit to clear it.`;
+      };
+      const apply = value => {
+        stored = value || '';
+        p.claude_profile = value || null;
+        if (!saving) fill();
+      };
+      sel.onchange = async () => {
+        const val = sel.value || null;
+        saving = true;
+        sel.disabled = true;
+        try {
+          const r = await fetch(`/api/rooms/${room.id}/participants/${actor.id}`, {
+            method: 'PATCH', headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ claude_profile: val }),
+          });
+          const data = await r.json().catch(() => ({}));
+          if (!r.ok) { showToast(data.error || 'Failed to change Claude profile', { error: true }); return; }
+          const saved = data.claude_profile !== undefined ? data.claude_profile : val;
+          apply(saved);
+          _rsbCacheClaudeProfile(room.id, actor.id, saved);
+          const desc = saved ? `Claude profile ${saved}` : _cpInheritText(actor);
+          showToast(`${actor.name || 'Agent'} in this room: ${desc}. A changed profile starts a new session here.`);
+        } catch { showToast('Failed to change Claude profile', { error: true }); }
+        finally { saving = false; sel.disabled = false; fill(); }
+      };
+      fill();
+      _rsbCpControls.set(actor.id, apply);
+      line.append(lbl, sel);
+      wrap.append(line, hint);
+      return wrap;
     }
 
     function renderParticipants(parts, allActors) {
@@ -294,6 +360,8 @@ function renderRoomSidebar(room, participants) {
           statusDot.title = status;
           meta.append(typeChip, statusDot, document.createTextNode(status));
           info.append(nameRow, meta);
+          const cp = (p.type || p.actor_type) === 'ai' ? claudeProfileControl(p, actorById.get(actorId)) : null;
+          if (cp) { info.appendChild(cp); row.style.alignItems = 'flex-start'; }
           row.append(av, info);
           body.appendChild(row);
         });
@@ -890,8 +958,25 @@ function reloadRsbAgentsPanel() {
   if (_rsbReloadAgents) _rsbReloadAgents();
 }
 
+function _rsbCacheClaudeProfile(roomId, actorId, value) {
+  for (const p of roomParticipantsCache[roomId] || []) if (p.actor_id === actorId) p.claude_profile = value || null;
+}
+
+// participant_updated (room broadcast): another tab or this one changed an agent's Claude profile for one room.
+function applyRsbParticipantUpdate(msg) {
+  if (!msg || !('claude_profile' in msg)) return;
+  const value = typeof msg.claude_profile === 'string' && msg.claude_profile ? msg.claude_profile : null;
+  _rsbCacheClaudeProfile(msg.room_id, msg.actor_id, value);
+  if (!_rsbReloadAgents || _rsbCpRoomId !== msg.room_id) return;
+  const apply = _rsbCpControls.get(msg.actor_id);
+  if (apply) apply(value);
+  else if (value) _rsbReloadAgents();
+}
+
 function closeRsbPopover() {
   _rsbReloadAgents = null;
+  _rsbCpRoomId = null;
+  _rsbCpControls.clear();
   if (_rsbOutsideListener) { document.removeEventListener('click', _rsbOutsideListener); _rsbOutsideListener = null; }
   if (_rsbPopover) { _rsbPopover.remove(); _rsbPopover = null; }
   if (_rsbActiveBtn) { _rsbActiveBtn.classList.remove('active'); _rsbActiveBtn = null; }

@@ -846,7 +846,8 @@ async function uaRemoveProfile(m, name) {
     return;
   }
   if (res.status === 409 && Array.isArray(res.data?.used_by) && res.data.used_by.length) {
-    uaSetPanelMsg(m, name, `${uaUsedByText(res.data.used_by)}. Pick another Claude profile for them first.`);
+    const where = res.data.used_by.some(u => u && u.room_id != null) ? ' For a room, change it in that room’s Agents panel.' : '';
+    uaSetPanelMsg(m, name, `${uaUsedByText(res.data.used_by)}. Pick another Claude profile for them first.${where}`);
     return;
   }
   uaSetPanelMsg(m, name, `Couldn’t remove: ${res.error}`);

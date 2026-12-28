@@ -373,6 +373,11 @@ function handleWsMessage(msg, raw) {
     return;
   }
 
+  if (msg.type === 'participant_updated') {
+    if (typeof applyRsbParticipantUpdate === 'function') applyRsbParticipantUpdate(msg);
+    return;
+  }
+
   if (msg.type === 'invite_suggestion') {
     showInviteCard(msg);
     return;

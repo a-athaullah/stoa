@@ -25209,6 +25209,17 @@ async function run() {
     const usedBy = c => c.byClass('ua-used-by').map(n => n.textContent);
     assert.deepStrictEqual(usedBy(card('m-a')), ['Used by Ara, Ara/Sofia', `Used by ${evilHost}`, 'Not used by any agent'], 'one line per profile, labels as literal text');
     assert.deepStrictEqual(usedBy(card('m-b')), ['Not used by any agent']);
+    const savedReq = ctx.clRequest;
+    const panelMsg = () => vm.runInContext('uaState.panelMsg', ctx).get(vm.runInContext('uaPanelKey', ctx)(data.machines[0], 'qiscus'));
+    const roomRows = [{ actor_id: 2, sub_agent_id: null, label: 'Ara' }, { actor_id: 2, sub_agent_id: null, room_id: 11, room_title: 'Checkout', label: 'Ara in room "Checkout"' }, { actor_id: 2, sub_agent_id: null, room_id: 12, room_title: 'Old, notes', label: 'Ara in room "Old, notes" (archived)' }];
+    ctx.clRequest = async () => ({ ok: false, status: 409, error: 'in use', data: { used_by: roomRows } });
+    await vm.runInContext('uaRemoveProfile', ctx)(data.machines[0], 'qiscus');
+    assert.strictEqual(panelMsg(), 'Used by Ara, Ara in room "Checkout", Ara in room "Old, notes" (archived). Pick another Claude profile for them first. For a room, change it in that room’s Agents panel.', 'a refusal naming rooms says where to change them');
+    ctx.clRequest = async () => ({ ok: false, status: 409, error: 'in use', data: { used_by: roomRows.slice(0, 1) } });
+    await vm.runInContext('uaRemoveProfile', ctx)(data.machines[0], 'qiscus');
+    assert.strictEqual(panelMsg(), 'Used by Ara. Pick another Claude profile for them first.', 'no room rows, no room hint');
+    vm.runInContext('uaState.panelMsg', ctx).clear();
+    ctx.clRequest = savedReq;
     const headCount = vm.runInContext('uaAccountCount', ctx);
     const cp = (email, logged_in = true) => ({ claude: { logged_in, account: { email } } });
     const counted = { accounts: { claude: ['me@x.com'], codex: ['me@x.com'] } };
@@ -25481,6 +25492,159 @@ async function run() {
     const n = fjsonCalls.length;
     ctx.handleActorRemoved(8, [1]); await flush();
     assert.strictEqual(fjsonCalls.length, n, 'a closed popover is not reloaded');
+  });
+
+  await test('room agents popover — per-room Claude profile select: options, save, rollback on error, live update, non-claude clear', async () => {
+    const vm = require('vm');
+    const fs = require('fs');
+    class El {
+      constructor(tag) { this.tagName = tag.toUpperCase(); this.style = {}; this.dataset = {}; this.children = []; this.parentNode = null; this._text = ''; this.attrs = {}; this.cls = new Set();
+        const cls = this.cls; this.classList = { add: (...c) => c.forEach(x => cls.add(x)), remove: (...c) => c.forEach(x => cls.delete(x)), toggle: (c, on) => (on ?? !cls.has(c)) ? cls.add(c) : cls.delete(c), contains: c => cls.has(c) }; }
+      set className(v) { String(v).split(/\s+/).filter(Boolean).forEach(c => this.classList.add(c)); }
+      get className() { return [...this.cls].join(' '); }
+      appendChild(c) { if (c.parentNode) c.remove(); c.parentNode = this; this.children.push(c); return c; }
+      append(...cs) { for (const c of cs) this.appendChild(typeof c === 'string' ? Object.assign(new El('#text'), { textContent: c }) : c); }
+      remove() { const p = this.parentNode; if (p) { p.children = p.children.filter(x => x !== this); this.parentNode = null; } }
+      replaceChildren(...cs) { this.children.forEach(c => { c.parentNode = null; }); this.children = []; this.append(...cs); }
+      set innerHTML(v) { this.children.forEach(c => { c.parentNode = null; }); this.children = []; this._text = String(v).replace(/<[^>]*>/g, ''); }
+      get innerHTML() { return ''; }
+      set textContent(v) { this.children = []; this._text = String(v); }
+      get textContent() { return this._text + this.children.map(c => c.textContent).join(''); }
+      setAttribute(k, v) { this.attrs[k] = String(v); } getAttribute(k) { return this.attrs[k]; }
+      addEventListener() {} removeEventListener() {} focus() {} click() {}
+      getBoundingClientRect() { return { top: 0, left: 0, bottom: 0, right: 0, width: 0, height: 0 }; }
+      querySelector() { return null; } querySelectorAll() { return []; }
+      contains(n) { for (let x = n; x; x = x.parentNode) if (x === this) return true; return false; }
+      get options() { return this.children.filter(c => c.tagName === 'OPTION'); }
+    }
+    const doc = { body: new El('body'), createElement: t => new El(t), createTextNode: t => Object.assign(new El('#text'), { textContent: t }), getElementById: id => (id === 'room-sidebar' ? sidebar : null),
+      querySelector: () => null, querySelectorAll: () => [], addEventListener() {}, removeEventListener() {}, contains: n => doc.body.contains(n) };
+    const sidebar = doc.body.appendChild(new El('div'));
+    const server = {
+      actors: [
+        { id: 1, name: 'Aan', type: 'human' },
+        { id: 7, name: 'Quill', type: 'ai', adapter: 'claude', claude_profile: 'work', claude_profiles: ['default', 'work', 'home'], online: true },
+        { id: 8, name: 'Wren', type: 'ai', adapter: 'codex', claude_profile: null, claude_profiles: ['work'] },
+        { id: 9, name: 'Moss', type: 'ai', adapter: 'codex', claude_profile: null, claude_profiles: null },
+        { id: 10, name: 'Fern', type: 'ai', claude_profile: null, claude_profiles: ['work'] },
+      ],
+      parts: [
+        { actor_id: 1, name: 'Aan', type: 'human', claude_profile: null },
+        { actor_id: 7, name: 'Quill', type: 'ai', claude_profile: null },
+        { actor_id: 8, name: 'Wren', type: 'ai', claude_profile: 'work' },
+        { actor_id: 9, name: 'Moss', type: 'ai', claude_profile: null },
+        { actor_id: 10, name: 'Fern', type: 'ai', claude_profile: 'gone' },
+      ],
+    };
+    const fjsonCalls = [];
+    const fjson = async url => {
+      fjsonCalls.push(url);
+      const snap = JSON.parse(JSON.stringify(server));
+      if (url.endsWith('/participants')) return snap.parts;
+      if (url.endsWith('/sub-agents')) return [];
+      if (url === '/api/actors') return snap.actors;
+      return [];
+    };
+    const toasts = [];
+    const calls = [];
+    let reply = null; let release = null;
+    const fetchFn = async (url, opts) => {
+      calls.push({ url, method: opts.method, body: JSON.parse(opts.body) });
+      if (release) await new Promise(r => { release = r; });
+      const { status, data } = reply();
+      return { ok: status < 400, status, json: async () => data };
+    };
+    const ctx = { document: doc, window: { innerWidth: 1280, innerHeight: 800, addEventListener() {} }, localStorage: { getItem: () => null, setItem() {}, removeItem() {} }, fjson, fetch: fetchFn,
+      requestAnimationFrame: f => f(), setTimeout: f => f(), getAvailableModels: () => [], showToast: (m, o) => toasts.push({ m, error: !!o?.error }), console,
+      humanActor: { id: 1 }, allActors: [], actorByName: {}, settingsActors: [], sRowStates: new Map(), currentRoomId: 5,
+      roomParticipantsCache: { 5: [{ actor_id: 7, claude_profile: null }], 6: [{ actor_id: 7, claude_profile: null }] },
+      syncNewRoomBtn() {}, refreshRoomList() {}, renderChatHeader() {}, isPrimaryParticipant: () => false, makePrimaryBadge: () => new El('span'),
+      tasksRailButton: mkBtn => mkBtn('Tasks', '', () => {}) };
+    vm.createContext(ctx);
+    for (const f of ['public/js/settings/agents.js', 'public/js/rooms/room-sidebar.js']) vm.runInContext(fs.readFileSync(path.join(__dirname, f), 'utf8'), ctx);
+    const flush = () => new Promise(r => setImmediate(r));
+    ctx.renderRoomSidebar({ id: 5, title: 'Checkout' }, []);
+    sidebar.children.find(b => b.dataset.tooltip === 'Agents').onclick(); await flush(); await flush();
+    const pop = () => doc.body.children.find(c => c.classList.contains('h-rsb-popover'));
+    const walk = (n, out = []) => { out.push(n); n.children.forEach(c => walk(c, out)); return out; };
+    const sel = actorId => walk(pop()).find(n => n.tagName === 'SELECT' && n.id === `rsb-cp-5-${actorId}`);
+    const opts = s => s.options.map(o => [o.value, o.textContent]);
+
+    const q = sel(7);
+    assert.ok(q, 'a claude agent gets the select');
+    assert.deepStrictEqual(opts(q), [['', 'inherit (work)'], ['default', 'default'], ['work', 'work'], ['home', 'home']]);
+    assert.strictEqual(q.value, '', 'no room value = inherit');
+    const label = walk(pop()).find(n => n.tagName === 'LABEL' && n.htmlFor === q.id);
+    assert.ok(label && label.textContent === 'Claude profile', 'the label is tied to the select');
+    const hint = walk(pop()).find(n => n.id === q.attrs['aria-describedby']);
+    assert.match(hint.textContent, /^Applies to this room only\. Changing it starts a new session here; sub-agents on inherit follow it\.$/);
+    assert.ok(!walk(pop()).some(n => n.tagName === 'SELECT' && n.id === 'rsb-cp-5-1'), 'a human gets no select');
+    assert.ok(!sel(9), 'a non-claude agent without a room value gets no select');
+    assert.deepStrictEqual(opts(sel(8)), [['', 'inherit (default)'], ['work', 'work']], 'a non-claude agent with a stored value can only clear it');
+    assert.match(walk(pop()).find(n => n.id === sel(8).attrs['aria-describedby']).textContent, /Wren does not run on Claude/);
+    assert.deepStrictEqual(opts(sel(10)).at(-1), ['gone', 'gone (missing)'], 'an adapter-less agent counts as claude; a vanished name stays selected as missing');
+    assert.strictEqual(sel(10).value, 'gone');
+
+    reply = () => ({ status: 200, data: { ok: true, actor_id: 7, claude_profile: 'home' } });
+    release = () => {};
+    q.value = 'home';
+    const saving = q.onchange();
+    await flush();
+    assert.strictEqual(q.disabled, true, 'disabled while saving');
+    release(); await saving;
+    release = null;
+    assert.deepStrictEqual(calls.at(-1), { url: '/api/rooms/5/participants/7', method: 'PATCH', body: { claude_profile: 'home' } });
+    assert.strictEqual(q.disabled, false);
+    assert.strictEqual(q.value, 'home');
+    assert.strictEqual(ctx.roomParticipantsCache[5][0].claude_profile, 'home', 'the room cache follows');
+    assert.strictEqual(ctx.roomParticipantsCache[6][0].claude_profile, null, 'another room is untouched');
+    assert.deepStrictEqual(toasts.at(-1), { m: 'Quill in this room: Claude profile home. A changed profile starts a new session here.', error: false });
+
+    reply = () => ({ status: 400, data: { error: 'Unknown Claude profile "default2"' } });
+    q.value = 'default';
+    await q.onchange();
+    assert.strictEqual(q.value, 'home', 'a refused change puts the old value back');
+    assert.strictEqual(q.disabled, false);
+    assert.deepStrictEqual(toasts.at(-1), { m: 'Unknown Claude profile "default2"', error: true });
+    assert.deepStrictEqual(calls.at(-1).body, { claude_profile: 'default' });
+
+    reply = () => { throw new Error('offline'); };
+    q.value = '';
+    await q.onchange();
+    assert.strictEqual(q.value, 'home', 'a network failure puts the old value back');
+    assert.deepStrictEqual(toasts.at(-1), { m: 'Failed to change Claude profile', error: true });
+
+    reply = () => ({ status: 200, data: { ok: true, actor_id: 7, claude_profile: null } });
+    q.value = '';
+    await q.onchange();
+    assert.deepStrictEqual(calls.at(-1).body, { claude_profile: null }, 'inherit is sent as null');
+    assert.strictEqual(q.value, '');
+    assert.strictEqual(toasts.at(-1).m, 'Quill in this room: inherit (work). A changed profile starts a new session here.');
+
+    ctx.applyRsbParticipantUpdate({ type: 'participant_updated', room_id: 5, actor_id: 7, claude_profile: 'default' });
+    assert.strictEqual(q.value, 'default', 'a change from another tab shows in the open popover');
+    assert.strictEqual(ctx.roomParticipantsCache[5][0].claude_profile, 'default');
+    ctx.applyRsbParticipantUpdate({ type: 'participant_updated', room_id: 6, actor_id: 7, claude_profile: 'work' });
+    assert.strictEqual(q.value, 'default', 'another room\'s change leaves this popover alone');
+    assert.strictEqual(ctx.roomParticipantsCache[6][0].claude_profile, 'work', 'but its cache follows');
+    ctx.applyRsbParticipantUpdate({ type: 'participant_updated', room_id: 5, actor_id: 7 });
+    assert.strictEqual(q.value, 'default', 'an update without claude_profile changes nothing');
+    ctx.applyRsbParticipantUpdate({ type: 'participant_updated', room_id: 5, actor_id: 8, claude_profile: null });
+    assert.strictEqual(sel(8).value, '', 'a cleared value on a non-claude agent shows inherit');
+
+    const n = fjsonCalls.length;
+    server.parts.find(p => p.actor_id === 9).claude_profile = 'work';
+    ctx.applyRsbParticipantUpdate({ type: 'participant_updated', room_id: 5, actor_id: 9, claude_profile: 'work' });
+    await flush(); await flush();
+    assert.ok(fjsonCalls.length > n, 'a value for an agent without a select reloads the popover');
+    assert.ok(sel(9), 'which then shows the select so it can be cleared');
+
+    ctx.closeRsbPopover();
+    const m = fjsonCalls.length;
+    ctx.applyRsbParticipantUpdate({ type: 'participant_updated', room_id: 5, actor_id: 9, claude_profile: 'home' });
+    await flush();
+    assert.strictEqual(fjsonCalls.length, m, 'a closed popover is not reloaded');
+    assert.strictEqual(ctx.roomParticipantsCache[5].length, 1);
   });
 
   await test('schedules panel — every form spec passes server validation unchanged, summaries and next run read naturally', () => {
