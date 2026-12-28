@@ -1773,6 +1773,18 @@ function runUnitTests() {
     assert.strictEqual(resolveWith({ type: 'result', subtype: 'success', result: 'done', session_id: 's1' }).isError, false, 'missing is_error is not an error');
   });
 
+  // Streamed text wins over event.result in content, so the limit text of a turn cut mid-answer needs its own field.
+  ut('ClaudeSession result: resultText keeps the CLI final text when tokens were streamed', () => {
+    const { ClaudeSession } = require('./claude-session');
+    const session = Object.create(ClaudeSession.prototype);
+    Object.assign(session, { busy: true, _turnStarted: true, _autoTurn: null, _accContent: 'Now running the tests.', _queue: [], _backgroundTasks: [], _currentTaskId: 't1' });
+    let out = null;
+    session._currentResolve = (r) => { out = r; };
+    session._handleEvent({ type: 'result', subtype: 'success', is_error: true, result: "You've hit your 5-hour limit · resets 3:30pm", session_id: 's1' });
+    assert.strictEqual(out.content, 'Now running the tests.');
+    assert.strictEqual(out.resultText, "You've hit your 5-hour limit · resets 3:30pm");
+  });
+
   ut('CodexSession close: non-zero exit resolves isError, clean exit does not', () => {
     const { EventEmitter } = require('events');
     const cp = require('child_process');
@@ -5467,6 +5479,83 @@ console.log(JSON.stringify({ pid: process.pid, mlc: process.env.MallocLargeCache
       stoa.activeTriggers.clear();
       stoa.triggerQueue.length = 0;
       stoa.__resetDeps();
+    }
+  });
+
+  // Real sessions against a fake `claude` that, like the CLI, reads its login once at start.
+  await uta('processTrigger: a Claude limit stop closes the process; the next message resumes the session on the new login', async () => {
+    const stoa = require('./stoa.js');
+    const fs = require('fs'), os = require('os'), path = require('path');
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'stoa-limit-'));
+    const bin = path.join(root, 'bin');
+    const workdir = path.join(root, 'work');
+    fs.mkdirSync(bin);
+    fs.mkdirSync(workdir);
+    const login = path.join(root, 'login');
+    const starts = path.join(root, 'starts');
+    fs.writeFileSync(path.join(bin, 'claude'), `#!${process.execPath}
+const fs = require('fs');
+const mode = fs.readFileSync(${JSON.stringify(login)}, 'utf8');
+const at = process.argv.indexOf('--resume');
+fs.appendFileSync(${JSON.stringify(starts)}, JSON.stringify({ mode, resume: at > 0 ? process.argv[at + 1] : null }) + '\\n');
+const LIMIT = "You've hit your 5-hour limit · resets 3:30pm (Asia/Jakarta)";
+const emit = (e) => process.stdout.write(JSON.stringify(e) + '\\n');
+require('readline').createInterface({ input: process.stdin }).on('line', () => {
+  emit({ type: 'assistant' });
+  if (mode === 'midway') emit({ type: 'stream_event', event: { type: 'content_block_delta', delta: { type: 'text_delta', text: 'Working on it.' } } });
+  const result = { limit: LIMIT, midway: LIMIT, error: 'API Error: 500 overloaded', quote: 'It said: ' + LIMIT, ok: 'done' }[mode];
+  emit({ type: 'result', subtype: 'success', is_error: !['ok', 'quote'].includes(mode), result, session_id: 'sess-limit' });
+});
+`, { mode: 0o755 });
+    const sent = [];
+    const origPath = process.env.PATH;
+    process.env.PATH = `${bin}${path.delimiter}${origPath}`;
+    stoa.__setDeps({ send: (m) => sent.push(m) });
+    const pooled = () => [...stoa.sessionPool.keys()].filter(k => k.startsWith(path.resolve(workdir) + '::'));
+    const drop = () => { for (const k of pooled()) { stoa.sessionPool.get(k).shutdown(); stoa.sessionPool.delete(k); stoa.clearSessionIdleTimer(k); } };
+    let n = 0;
+    const run = async () => {
+      const message_id = `limit-${++n}`;
+      await stoa.processTrigger({ room_id: 99, message_id, prompt: 'go', workdir, claude_session_id: 'sess-limit' });
+      const done = sent.find(m => m.type === 'agent_complete' && m.message_id === message_id);
+      assert.ok(done, `agent_complete sent for ${message_id}: ${JSON.stringify(sent.filter(m => m.message_id === message_id))}`);
+      return done;
+    };
+    try {
+      stoa.activeTriggers.clear();
+      stoa.triggerQueue.length = 0;
+      for (const [mode, content] of [['limit', "You've hit your 5-hour limit · resets 3:30pm (Asia/Jakarta)"], ['midway', 'Working on it.']]) {
+        fs.writeFileSync(login, mode);
+        const stopped = await run();
+        assert.strictEqual(stopped.content, content);
+        assert.strictEqual(stopped.result_meta.exit_reason, 'error');
+        assert.strictEqual(stopped.claude_session_id, 'sess-limit', 'the session id is still reported, so it can be resumed');
+        assert.deepStrictEqual(pooled(), [], `${mode}: session left the pool`);
+        fs.writeFileSync(login, 'ok');
+        const next = await run();
+        assert.strictEqual(next.content, 'done', `${mode}: next message runs on the new login`);
+        assert.deepStrictEqual(JSON.parse(fs.readFileSync(starts, 'utf8').trim().split('\n').pop()), { mode: 'ok', resume: 'sess-limit' });
+        drop();
+      }
+      // Any other failure, and a normal answer quoting the phrase, keep the process.
+      for (const mode of ['error', 'quote']) {
+        fs.writeFileSync(login, mode);
+        await run();
+        const [key] = pooled();
+        assert.ok(key, `${mode}: session stays in the pool`);
+        const kept = stoa.sessionPool.get(key);
+        await run();
+        assert.strictEqual(stoa.sessionPool.get(key), kept, `${mode}: same process answers the next message`);
+        assert.strictEqual(kept._dead, false);
+        drop();
+      }
+    } finally {
+      drop();
+      process.env.PATH = origPath;
+      stoa.activeTriggers.clear();
+      stoa.triggerQueue.length = 0;
+      stoa.__resetDeps();
+      fs.rmSync(root, { recursive: true, force: true });
     }
   });
 

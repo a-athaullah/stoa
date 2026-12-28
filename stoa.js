@@ -223,7 +223,7 @@ var require_transcript_sanitizer = __commonJS({
 });
 
 // stoa.js
-var CLIENT_VERSION = "0.11.18";
+var CLIENT_VERSION = "0.11.19";
 var WebSocket = require("ws");
 var readline = require("readline");
 var fs = require("fs");
@@ -1076,6 +1076,12 @@ function describeBackgroundTasks(session) {
 function warnBackgroundKill(session, reason, sessionKey = "") {
   if (!session?.hasBackgroundTasks?.()) return;
   console.warn(`[stoa] ${reason}: terminating session with ${session._backgroundTasks.length} background task(s) still running [${describeBackgroundTasks(session)}] ${sessionKey}`);
+}
+// "You've hit your 5-hour limit · resets 3:30pm": the CLI answers this itself, from the login it read
+// at start. Only a failed turn with a short final text counts, never an answer that quotes the phrase.
+function isClaudeLimitStop({ isError, resultText, content }) {
+  const text = String(resultText || content || "").trim();
+  return isError === true && text.length < 200 && /\bhit your\b.*\blimit\b/i.test(text);
 }
 function startSessionIdleTimer(sessionKey, holdSince = null) {
   clearSessionIdleTimer(sessionKey);
@@ -2464,6 +2470,15 @@ ${allNotes}`;
         completeMsg.attachments = attachments;
       }
       send(completeMsg);
+      // The process keeps the account it started with, so after a new login it would go on answering
+      // with the old limit. Drop it: the next message starts a process that reads the current login and
+      // resumes this session. No retry here, the account really is out of quota on the first stop.
+      if (triggerHarness === "claude" && isClaudeLimitStop(result)) {
+        console.log(`[stoa] Claude limit stop, closing session so the next message reads the current login: msg=${message_id} ${sessionKey}`);
+        warnBackgroundKill(session, `limit stop msg=${message_id}`, sessionKey);
+        session.shutdown();
+        sessionPool.delete(sessionKey);
+      }
       if (usage || modelUsage) {
         send({ type: "usage_report", room_id, message_id, actor_id: ACTOR_ID, model: targetModel || "unknown", usage: usage || {}, modelUsage: modelUsage || {}, totalCostUsd: totalCostUsd || 0 });
       }

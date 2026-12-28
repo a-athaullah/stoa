@@ -166,6 +166,7 @@ All WS events carry `thread_id` (null for root). Thread-specific events routed t
 - One session per (participant_id, thread_id, workdir) tuple
 - Sessions persist across server restarts (stored in DB)
 - Idle timeout: 5 minutes (configurable via `SESSION_IDLE_TTL`)
+- Limit stop (`isClaudeLimitStop` in stoa.js: failed turn whose final CLI text is "You've hit your … limit"): after `agent_complete` the process is shut down and leaves `sessionPool`, because the CLI keeps the login it read at start. The next trigger spawns a new process and resumes the same session id. No retry in the same turn; background tasks of that process end with it (logged by `warnBackgroundKill`)
 - Session key includes thread_id for thread-level isolation
 
 ### Agent Sessions

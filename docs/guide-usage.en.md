@@ -684,6 +684,8 @@ If an agent's Claude credentials expire, it will reply with "Not logged in · Pl
 
 To sign out the agent's Claude account (e.g., to switch accounts or test the re-auth flow), type `/logout` in the same single-agent room.
 
+**Switching accounts after a usage limit:** when a Claude run stops with "You've hit your … limit", Stoa closes that Claude process. After you sign in to another account, just send the next message: it continues the same session on the new login, with no agent restart.
+
 > Both commands are restricted to rooms with exactly one AI agent, because Claude credentials are machine-global — re-authenticating affects all agents on that machine.
 
 ### Login Session Health
